@@ -1,0 +1,3998 @@
+--[[
+    YINYANG GAME DUMPER v10.0
+    Collects as much client-visible info as possible into one txt. v6 adds: server size/fill/uptime/ping+jitter/region hints/public server sample, per-player web profiles (account age, bans, friends), full world geometry (every map/structure group with part size/color/coordinates/material, NPCs, spawn points, billboards, world bounding box), animation tracks + animation asset index, playing sounds + audio asset index, every GUI text string, tagged entity dump. Minimal GUI: a welcome/avatar loading screen, then a single START DECOMPILATION button and a colored console. Account name is scrubbed. Black and white, mobile-friendly glass GUI.
+]]
+
+--[[ CHANGELOG v5 -> v6
+ 1. SERVER section: player count/fill %, max players, uptime, ping with jitter over several samples, server region hints (locale + distance estimate), public server sample stats (avg fill, biggest/smallest, avg fps/ping), game-wide totals (visits, total playing, estimated active servers)
+ 2. PROFILES section: per-player web profile (account age in days, ban status, verified badge, bio, friends/followers/followings counts)
+ 3. GEOMETRY section: every Workspace part grouped by map/structure, with size, color (hex), material, anchored, transparency, coordinates, and the group's bounding box; overall world bounding box
+ 4. GEOMETRY also lists NPC models (position, health, attributes), SpawnLocations, and world-space BillboardGuis
+ 5. ANIMATIONS section: every animation track currently playing on players and NPCs, plus a full index of animation asset IDs used in the game
+ 6. AUDIO section: every sound currently playing (id, volume, position in track) plus a count of all Sound/SoundGroup instances
+ 7. UITEXT section: every non-empty text string in PlayerGui/StarterGui, for finding UI-driven config/strings
+ 8. ENTITIES section: every tagged entity (EntityId attribute) with its id, mode, gamemode, alive state, position, attributes
+ 9. GUI rebuilt: a loading screen first ("Welcome <name>" + avatar + progress bar), then a minimal panel with one START DECOMPILATION button and a colored console (white=ok, gray=info/section, red=error)
+10. Console messages are now color-coded by severity instead of one flat color
+11. Mobile support kept and tightened (UIScale, floating toggle button, larger tap targets)
+12. CONFIG additions: PingSamples, PlayerWebInfo, PlayerWebCap, GeoGroupCap, GeoPartsPerGroup to control the new sections' cost
+]]
+
+-- ═════════════ CONFIG ═════════════
+local CONFIG = {
+    Folder            = "YinYang Decompiled Games",
+    DecompileTimeout  = 8,       -- seconds before one script is skipped
+    UseHttp           = true,    -- fetch universe stats from the Roblox games API via executor request()
+    ScanNil           = true,    -- include instances parented to nil
+    ScrubName         = true,    -- replace your account name with LocalPlayer in the saved txt
+    MaxFileBytes      = 5 * 1048576,  -- split the saved dump into part files above this size (5 MB)
+    UseApiDump        = true,    -- fetch the official Roblox API dump for the ALLPROPS section (one-time download)
+    ApiDumpPropCap    = 40,      -- max properties listed per class in ALLPROPS
+    ApiDumpTotalLines = 6000,    -- overall line budget for ALLPROPS
+    ConstraintCap     = 1500,    -- max constraint/joint lines listed
+    NetcallShapesPerAction = 5,  -- distinct packet shapes kept per action name in NETCALLS
+    LogoAssetId = 0,              -- your own uploaded image/decal asset id for branding (0 = no logo, plain text title)
+
+    -- v8: StreamingEnabled games only load the world near the player - a one-shot scan otherwise misses
+    -- most of the map. This forces more of it to load first.
+    ForceStream       = true,
+    StreamRadius      = 100000,   -- studs; passed to RequestStreamAroundAsync and the temporary radius override
+    StreamWaitSeconds = 4,        -- grace period for streamed content to actually arrive before scanning
+
+    -- v8: full per-part property dump across every root (not just Workspace)
+    AllPartsCap         = 20000,  -- total part lines across the whole dump
+    AllPartsPerGroupCap = 80,     -- max part lines listed per top-level group
+    PingSamples       = 8,       -- ping samples taken for the SERVER section
+    PlayerWebInfo     = true,    -- fetch each player's public web profile in PROFILES
+    PlayerWebCap      = 12,      -- max players to fetch profiles for (rate-limit friendly)
+    GeoGroupCap       = 400,     -- max top-level Workspace groups tracked in GEOMETRY
+    GeoPartsPerGroup  = 60,      -- max part lines listed per group in GEOMETRY
+    Sections = {
+        meta = true, web = true, subplaces = true, server = true, profiles = false, changes = true, executor = true, env = true,
+        streaming = true, props = true, lightingfx = true, allprops = false, players = true, interact = true,
+        geometry = true, allparts = true, animations = true, audio = true, uitext = true, entities = true,
+        constraints = true, attrindex = true, tree = true, remotes = true, netcalls = true, netcallsgrouped = true,
+        traffic = true, statediff = true, modules = true, upvalues = true, callsites = true, stats = true,
+        numbers = true, scripts = true,
+    },
+    TreeRoots = { "ReplicatedStorage", "ReplicatedFirst", "StarterPlayer", "StarterGui", "StarterPack",
+        "Lighting", "Teams", "SoundService", "Chat", "TextChatService", "Players", "Workspace" },
+    TreeMaxNodes      = 30000,
+    TreeDepth         = 8,
+    WorkspaceDepth    = 3,
+    WorkspaceChildCap = 40,
+    ChildCap          = 80,
+    GroupThreshold    = 3,       -- same name+class siblings above this are collapsed into one "xN" line
+    ExportDepth       = 4,       -- module export depth
+    ExportMaxKeys     = 150,
+    ExportMaxLines    = 1200,    -- per module
+    GCMaxFunctions    = 250000,
+    GCMaxHits         = 300,
+    MaxScanInstances  = 500000,
+    MaxAssets         = 3000,
+    ToggleKey         = Enum.KeyCode.RightShift,
+}
+
+-- ═════════════ SERVICES ═════════════
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local function service(name)
+    local ok, result = pcall(game.GetService, game, name)
+    if ok then return result end
+    return nil
+end
+
+local CoreGui             = service("CoreGui")
+local MarketplaceService  = service("MarketplaceService")
+local HttpService         = service("HttpService")
+local CollectionService   = service("CollectionService")
+local PhysicsService      = service("PhysicsService")
+local Stats               = service("Stats")
+local LocalizationService = service("LocalizationService")
+local Workspace           = service("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ═════════════ STATE ═════════════
+local env = (getgenv and getgenv()) or _G
+if env.YYD_Cleanup then
+    pcall(env.YYD_Cleanup)
+end
+
+local REMOTE_CLASSES = {
+    RemoteEvent = true, RemoteFunction = true, UnreliableRemoteEvent = true,
+    BindableEvent = true, BindableFunction = true,
+}
+local LUA_KEYWORDS = {}
+for _, word in ipairs({ "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in",
+    "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while", "continue" }) do
+    LUA_KEYWORDS[word] = true
+end
+
+local ASSET_PROPS = {
+    Sound = { "SoundId" }, Animation = { "AnimationId" }, Decal = { "Texture" }, Texture = { "Texture" },
+    ImageLabel = { "Image" }, ImageButton = { "Image" }, MeshPart = { "MeshId", "TextureID" },
+    SpecialMesh = { "MeshId", "TextureId" }, ParticleEmitter = { "Texture" }, Beam = { "Texture" },
+    Trail = { "Texture" }, Shirt = { "ShirtTemplate" }, Pants = { "PantsTemplate" }, ShirtGraphic = { "Graphic" },
+    Sky = { "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp" },
+}
+
+local connections = {}
+local gui         = {}
+local census      = nil
+local sources     = nil
+local busy        = false
+local gameName    = nil
+local dumpMeta     = {}
+local lastSavedPath = nil
+
+-- ═════════════ UTILITIES ═════════════
+local logConsole = function(message)
+    print("[YinYang] " .. tostring(message))
+end
+
+local setProgress = function() end
+local setStage = function() end
+
+local function limitText(text, limit)
+    text = tostring(text)
+    if #text > limit then
+        return string.sub(text, 1, limit) .. "..."
+    end
+    return text
+end
+
+local function safeGet(inst, prop)
+    local ok, value = pcall(function() return inst[prop] end)
+    if ok then return value end
+    return nil
+end
+
+local function fullName(inst)
+    local ok, name = pcall(function() return inst:GetFullName() end)
+    return ok and name or tostring(inst)
+end
+
+local function isIdentifier(name)
+    return type(name) == "string" and name:match("^[%a_][%w_]*$") ~= nil and not LUA_KEYWORDS[name]
+end
+
+local function indexName(name)
+    if isIdentifier(name) then
+        return "." .. name
+    end
+    return "[" .. string.format("%q", name) .. "]"
+end
+
+local function getPath(inst)
+    local chain = {}
+    local current = inst
+    while current and current ~= game do
+        table.insert(chain, 1, current)
+        current = current.Parent
+    end
+    if current ~= game then
+        return string.format("nil --[[ parented to nil: %s ]]", inst.Name)
+    end
+    local first = chain[1]
+    if not first then return "game" end
+
+    local expression
+    local startIndex = 2
+    local isService = pcall(function() return game:GetService(first.ClassName) end)
+    if isService then
+        expression = string.format("game:GetService(%q)", first.ClassName)
+    else
+        expression = "game" .. indexName(first.Name)
+    end
+    if first.ClassName == "Players" and chain[2] == LocalPlayer then
+        expression = expression .. ".LocalPlayer"
+        startIndex = 3
+    end
+    for i = startIndex, #chain do
+        expression = expression .. indexName(chain[i].Name)
+    end
+    return expression
+end
+
+local function slashPath(inst)
+    local names = {}
+    local current = inst
+    while current and current ~= game do
+        table.insert(names, 1, current.Name)
+        current = current.Parent
+    end
+    if current ~= game then
+        table.insert(names, 1, "nil")
+    end
+    if names[1] == "Players" and names[2] == LocalPlayer.Name then
+        table.remove(names, 1)
+        names[1] = "LocalPlayer"
+    end
+    return table.concat(names, "/")
+end
+
+local function fmtNumber(n)
+    if n ~= n then return "0/0" end
+    if n == math.huge then return "math.huge" end
+    if n == -math.huge then return "-math.huge" end
+    if n == math.floor(n) and math.abs(n) < 1e15 then
+        return string.format("%d", n)
+    end
+    return tostring(n)
+end
+
+local serialize
+serialize = function(value, seen, depth)
+    local kind = typeof(value)
+    if kind == "string" then
+        local text = value
+        local note = ""
+        if #text > 400 then
+            text = string.sub(text, 1, 400)
+            note = string.format(" --[[ truncated, %d bytes total ]]", #value)
+        end
+        return string.format("%q", text) .. note
+    elseif kind == "number" then
+        return fmtNumber(value)
+    elseif kind == "boolean" or kind == "nil" then
+        return tostring(value)
+    elseif kind == "Vector3" then
+        return string.format("Vector3.new(%s, %s, %s)", fmtNumber(value.X), fmtNumber(value.Y), fmtNumber(value.Z))
+    elseif kind == "Vector2" then
+        return string.format("Vector2.new(%s, %s)", fmtNumber(value.X), fmtNumber(value.Y))
+    elseif kind == "CFrame" then
+        local components = { value:GetComponents() }
+        for i = 1, #components do
+            components[i] = fmtNumber(components[i])
+        end
+        return "CFrame.new(" .. table.concat(components, ", ") .. ")"
+    elseif kind == "Color3" then
+        return string.format("Color3.new(%s, %s, %s)", fmtNumber(value.R), fmtNumber(value.G), fmtNumber(value.B))
+    elseif kind == "UDim2" then
+        return string.format("UDim2.new(%s, %s, %s, %s)", fmtNumber(value.X.Scale), fmtNumber(value.X.Offset),
+            fmtNumber(value.Y.Scale), fmtNumber(value.Y.Offset))
+    elseif kind == "UDim" then
+        return string.format("UDim.new(%s, %s)", fmtNumber(value.Scale), fmtNumber(value.Offset))
+    elseif kind == "BrickColor" then
+        return string.format("BrickColor.new(%q)", value.Name)
+    elseif kind == "EnumItem" then
+        return tostring(value)
+    elseif kind == "Instance" then
+        return getPath(value)
+    elseif kind == "table" then
+        if seen[value] then return "{} --[[ cycle ]]" end
+        if depth >= 4 then return "{} --[[ max depth ]]" end
+        seen[value] = true
+        local items = {}
+        local count = 0
+        for key, item in pairs(value) do
+            count = count + 1
+            if count > 30 then
+                items[#items + 1] = "--[[ more ]]"
+                break
+            end
+            local keyText = isIdentifier(key) and key or ("[" .. serialize(key, seen, depth + 1) .. "]")
+            items[#items + 1] = keyText .. " = " .. serialize(item, seen, depth + 1)
+        end
+        seen[value] = nil
+        return "{" .. table.concat(items, ", ") .. "}"
+    end
+    return string.format("nil --[[ %s: %s ]]", kind, tostring(value))
+end
+
+local function toCode(value)
+    local ok, result = pcall(serialize, value, {}, 0)
+    if ok then return result end
+    return "nil --[[ serialize error ]]"
+end
+
+-- short single-line value for reports
+local function fmtValue(value)
+    local kind = typeof(value)
+    if kind == "Instance" then
+        return fullName(value)
+    elseif kind == "string" then
+        return '"' .. (value:gsub("%c", " ")) .. '"'
+    elseif kind == "number" or kind == "boolean" or kind == "nil" then
+        return tostring(value)
+    elseif kind == "table" then
+        return "{table}"
+    elseif kind == "function" then
+        return "function"
+    end
+    return toCode(value)
+end
+
+local function fmtKey(key)
+    if type(key) == "string" then
+        if isIdentifier(key) then return key end
+        return "[" .. string.format("%q", key) .. "]"
+    elseif type(key) == "number" then
+        return "[" .. fmtNumber(key) .. "]"
+    end
+    return "[<" .. typeof(key) .. ">]"
+end
+
+local function describeFunction(fn)
+    local kind = "function"
+    if islclosure and islclosure(fn) then
+        kind = "Lua function"
+    elseif iscclosure and iscclosure(fn) then
+        kind = "C function"
+    end
+    local ok, source, line, name = pcall(debug.info, fn, "sln")
+    if ok then
+        return string.format("%s %s @ %s:%s", kind, (name ~= nil and name ~= "") and name or "?",
+            tostring(source), tostring(line))
+    end
+    return kind
+end
+
+local attrIndex = {}
+
+local function recordAttr(name, value, path)
+    local entry = attrIndex[name]
+    if not entry then
+        entry = { count = 0, samples = {}, examples = {} }
+        attrIndex[name] = entry
+    end
+    entry.count = entry.count + 1
+    local text = limitText(fmtValue(value), 60)
+    if not entry.samples[text] then
+        entry.samples[text] = true
+        if #entry.examples < 20 then entry.examples[#entry.examples + 1] = text end
+    end
+end
+
+local function attrString(inst, maxCount)
+    local ok, attrs = pcall(inst.GetAttributes, inst)
+    if not ok or type(attrs) ~= "table" then return nil end
+    if CONFIG.Sections.attrindex then
+        local okPath, path = pcall(slashPath, inst)
+        for key, value in pairs(attrs) do
+            recordAttr(key, value, okPath and path or "?")
+        end
+    end
+    local keys = {}
+    for key in pairs(attrs) do keys[#keys + 1] = key end
+    if #keys == 0 then return nil end
+    table.sort(keys)
+    local list = {}
+    for i = 1, math.min(#keys, maxCount) do
+        list[#list + 1] = keys[i] .. "=" .. limitText(fmtValue(attrs[keys[i]]), 40)
+    end
+    if #keys > maxCount then
+        list[#list + 1] = string.format("+%d more", #keys - maxCount)
+    end
+    return table.concat(list, ", ")
+end
+
+local function resolveGlobal(name)
+    local current = (getgenv and getgenv()) or _G
+    for part in string.gmatch(name, "[^%.]+") do
+        if type(current) ~= "table" then return nil end
+        local ok, nextValue = pcall(function() return current[part] end)
+        if not ok or nextValue == nil then return nil end
+        current = nextValue
+    end
+    return current
+end
+
+local function httpRequest(url)
+    local fn = request or http_request or (syn and syn.request) or (http and http.request)
+    if not fn then return nil, "no request function" end
+    local ok, response = pcall(fn, { Url = url, Method = "GET" })
+    if not ok then return nil, tostring(response) end
+    if type(response) ~= "table" then return nil, "bad response" end
+    return response.Body, response.StatusCode
+end
+
+local function resolveGameName()
+    if gameName then return gameName end
+    local name = nil
+    pcall(function()
+        local info = MarketplaceService:GetProductInfo(game.PlaceId)
+        if info and info.Name then
+            name = (info.Name:gsub("[^%w_%s]", ""))
+            name = (name:gsub("%s+", "_"))
+        end
+    end)
+    if not name or name == "" then
+        name = "Place_" .. tostring(game.PlaceId)
+    end
+    gameName = name
+    return name
+end
+
+local function saveFile(content, tag)
+    if not writefile then return nil, "writefile unavailable" end
+    if makefolder and isfolder then
+        pcall(function()
+            if not isfolder(CONFIG.Folder) then makefolder(CONFIG.Folder) end
+        end)
+    end
+    local stamp = os.date("%Y%m%d_%H%M%S")
+    local path = string.format("%s/%s_%s_%s.txt", CONFIG.Folder, resolveGameName(), tag, stamp)
+    local ok, err = pcall(writefile, path, content)
+    if ok then return path end
+    return nil, tostring(err)
+end
+
+local function countLines(text)
+    local _, count = string.gsub(text, "\n", "\n")
+    return count + 1
+end
+local function saveFileMulti(document, tag)
+    if not writefile then return nil, "writefile unavailable" end
+    if makefolder and isfolder then
+        pcall(function()
+            if not isfolder(CONFIG.Folder) then makefolder(CONFIG.Folder) end
+        end)
+    end
+    local stamp = os.date("%Y%m%d_%H%M%S")
+    local cap = CONFIG.MaxFileBytes
+    if #document <= cap then
+        local path = string.format("%s/%s_%s_%s.txt", CONFIG.Folder, resolveGameName(), tag, stamp)
+        local ok, err = pcall(writefile, path, document)
+        if ok then return { path } end
+        return nil, tostring(err)
+    end
+    -- split on section boundaries so a section's text is never cut mid-way unless it alone exceeds the cap
+    local parts, current, paths = {}, {}, {}
+    local currentSize = 0
+    local marker = "\n====================================================================\n== SECTION: "
+    local pos = 1
+    local chunks = {}
+    local nextMarker = document:find(marker, pos, true)
+    if not nextMarker then
+        chunks = { document }
+    else
+        chunks[#chunks + 1] = document:sub(1, nextMarker - 1)
+        pos = nextMarker
+        while true do
+            local following = document:find(marker, pos + 1, true)
+            if following then
+                chunks[#chunks + 1] = document:sub(pos, following - 1)
+                pos = following
+            else
+                chunks[#chunks + 1] = document:sub(pos)
+                break
+            end
+        end
+    end
+    for _, chunk in ipairs(chunks) do
+        if currentSize > 0 and currentSize + #chunk > cap then
+            parts[#parts + 1] = table.concat(current)
+            current, currentSize = {}, 0
+        end
+        current[#current + 1] = chunk
+        currentSize = currentSize + #chunk
+        if currentSize > cap then
+            parts[#parts + 1] = table.concat(current)
+            current, currentSize = {}, 0
+        end
+    end
+    if currentSize > 0 then parts[#parts + 1] = table.concat(current) end
+
+    for index, part in ipairs(parts) do
+        local path = string.format("%s/%s_%s_%s_part%d-of-%d.txt", CONFIG.Folder, resolveGameName(), tag, stamp, index, #parts)
+        local ok, err = pcall(writefile, path, part)
+        if ok then
+            paths[#paths + 1] = path
+        else
+            return (#paths > 0 and paths or nil), tostring(err)
+        end
+    end
+    return paths
+end
+
+-- roots: the configured list plus any other direct child of game not already covered, so nothing is missed
+-- CoreGui/CorePackages are Roblox's own UI and internal modules, never the game's content
+local EXCLUDED_ROOTS = { Workspace = true, CoreGui = true, CorePackages = true }
+
+local function ensureAllRoots()
+    local seen = {}
+    for _, name in ipairs(CONFIG.TreeRoots) do seen[name] = true end
+    local ok, children = pcall(game.GetChildren, game)
+    if not ok then return end
+    for _, child in ipairs(children) do
+        if not seen[child.Name] and not EXCLUDED_ROOTS[child.Name] then
+            seen[child.Name] = true
+            table.insert(CONFIG.TreeRoots, child.Name)
+        end
+    end
+end
+
+
+local function trim(text)
+    return (tostring(text):match("^%s*(.-)%s*$"))
+end
+
+local ROBLOX_DEFAULTS = { "PlayerModule", "RbxCharacterSounds", "ChatScript", "BubbleChat", "PlayerScriptsLoader",
+    "ControlScript", "CameraScript" }
+
+local function isRobloxDefault(path)
+    for _, marker in ipairs(ROBLOX_DEFAULTS) do
+        if string.find(path, marker, 1, true) then return true end
+    end
+    return false
+end
+
+-- CoreGui/CorePackages hold Roblox's OWN internal scripts (chat, avatar editor, settings, FFlags...) -
+-- getscripts()/getloadedmodules() return those too since they're session-wide, not game-scoped, so every
+-- script must be checked against this before it's even added to the list, or a dump balloons into the
+-- tens of thousands of irrelevant Roblox-internal scripts instead of the game's own few hundred/thousand.
+local CORE_GUI = CoreGui
+local CORE_PACKAGES = service("CorePackages")
+
+local function isCoreRobloxScript(inst)
+    if CORE_GUI then
+        local ok, result = pcall(inst.IsDescendantOf, inst, CORE_GUI)
+        if ok and result then return true end
+    end
+    if CORE_PACKAGES then
+        local ok, result = pcall(inst.IsDescendantOf, inst, CORE_PACKAGES)
+        if ok and result then return true end
+    end
+    return false
+end
+
+-- Roblox's own feature-flag modules follow these naming prefixes regardless of where they're parented
+local function looksLikeRobloxFlagName(name)
+    return type(name) == "string" and (
+        name:find("^F[Ff]lag") or name:find("^DFFlag") or name:find("^GetFFlag") or name:find("^SetFFlag")
+        or name:find("^FInt") or name:find("^FString") or name:find("^FLog") or name:find("^DFInt")
+        or name:find("^DFString") or name:find("^SFFlag") or name:find("^GetFInt") or name:find("^GetFString")
+    ) ~= nil
+end
+
+-- replaces the local account name with "LocalPlayer" so dumps are safe to share
+local function scrubText(text)
+    if not CONFIG.ScrubName or not LocalPlayer then return text end
+    local name = LocalPlayer.Name
+    if type(name) ~= "string" or #name < 3 then return text end
+    local escaped = (name:gsub("%p", "%%%0"))
+    local result = string.gsub(text, escaped, "LocalPlayer")
+    return result
+end
+
+local INTERACT_PROPS = {
+    ProximityPrompt = { "ActionText", "ObjectText", "HoldDuration", "MaxActivationDistance", "KeyboardKeyCode" },
+    ClickDetector = { "MaxActivationDistance" },
+    Seat = {}, VehicleSeat = { "MaxSpeed" }, SpawnLocation = { "Neutral", "TeamColor" },
+    Tool = { "ToolTip", "CanBeDropped" },
+}
+
+-- ═════════════ CENSUS (single pass over the game) ═════════════
+local function safeDecompile(scriptObject)
+    local result = nil
+    task.spawn(function()
+        local ok, source = pcall(decompile, scriptObject)
+        result = { ok = ok, source = source }
+    end)
+    local started = os.clock()
+    while not result and os.clock() - started < CONFIG.DecompileTimeout do
+        RunService.Heartbeat:Wait()
+    end
+    if not result then return false, "timeout" end
+    return result.ok, result.source
+end
+
+local function runCensus()
+    if census then return census end
+    logConsole("census: scanning instances...")
+    local data = {
+        total = 0, classes = {}, remotes = {}, scripts = {}, assets = {}, assetOrder = {}, loaded = {},
+        interact = {}, buttons = {}, humanoids = {}, texts = {}, playing = {}, entities = {},
+    }
+    local seenScript, seenRemote = {}, {}
+
+    local function addScript(inst)
+        if seenScript[inst] then return end
+        if looksLikeRobloxFlagName(inst.Name) then return end
+        if isCoreRobloxScript(inst) then return end
+        local class = inst.ClassName
+        local accept = class == "LocalScript" or class == "ModuleScript"
+        if class == "Script" then
+            local okRun, runContext = pcall(function() return inst.RunContext end)
+            accept = okRun and runContext == Enum.RunContext.Client
+        end
+        if accept then
+            seenScript[inst] = true
+            local path = slashPath(inst)
+            local hash = nil
+            if getscripthash then
+                local okHash, value = pcall(getscripthash, inst)
+                if okHash then hash = value end
+            end
+            data.scripts[#data.scripts + 1] = {
+                obj = inst, path = path, class = class, hash = hash, default = isRobloxDefault(path),
+            }
+        end
+    end
+
+    local function consider(inst)
+        data.total = data.total + 1
+        local class = inst.ClassName
+        data.classes[class] = (data.classes[class] or 0) + 1
+
+        if REMOTE_CLASSES[class] and not seenRemote[inst] then
+            seenRemote[inst] = true
+            data.remotes[#data.remotes + 1] = {
+                inst = inst, name = inst.Name, class = class, path = getPath(inst), full = fullName(inst),
+            }
+        end
+        if class == "LocalScript" or class == "ModuleScript" or class == "Script" then
+            addScript(inst)
+        end
+        local interactProps = INTERACT_PROPS[class]
+        if interactProps and #data.interact < 600 then
+            local parts = {}
+            for _, prop in ipairs(interactProps) do
+                local value = safeGet(inst, prop)
+                if value ~= nil and value ~= "" then
+                    parts[#parts + 1] = prop .. "=" .. limitText(fmtValue(value), 50)
+                end
+            end
+            local position = nil
+            if class == "SpawnLocation" or class == "Seat" or class == "VehicleSeat" then
+                position = safeGet(inst, "Position")
+            elseif inst.Parent then
+                position = safeGet(inst.Parent, "Position")
+                if position == nil then position = safeGet(inst.Parent, "WorldPosition") end
+            end
+            data.interact[#data.interact + 1] = {
+                class = class, path = slashPath(inst), position = position, detail = table.concat(parts, ", "),
+            }
+        elseif (class == "TextButton" or class == "ImageButton") and #data.buttons < 400 then
+            local path = slashPath(inst)
+            if string.find(path, "^LocalPlayer/PlayerGui") then
+                data.buttons[#data.buttons + 1] = { class = class, path = path, text = tostring(safeGet(inst, "Text") or "") }
+            end
+        elseif class == "Humanoid" and #data.humanoids < 200 then
+            local model = inst.Parent
+            if model and not Players:GetPlayerFromCharacter(model) then
+                data.humanoids[#data.humanoids + 1] = {
+                    path = slashPath(model), health = safeGet(inst, "Health"),
+                    maxHealth = safeGet(inst, "MaxHealth"), walkSpeed = safeGet(inst, "WalkSpeed"),
+                    humanoid = inst,
+                }
+            end
+        end
+        if (class == "TextLabel" or class == "TextButton" or class == "TextBox") and #data.texts < 1500 then
+            local text = safeGet(inst, "Text")
+            if type(text) == "string" and string.find(text, "%S") then
+                local path = slashPath(inst)
+                if string.find(path, "^LocalPlayer/PlayerGui") or string.find(path, "^StarterGui") then
+                    data.texts[#data.texts + 1] = { path = path, text = text, visible = safeGet(inst, "Visible") }
+                end
+            end
+        end
+        if class == "Sound" and #data.playing < 200 and safeGet(inst, "IsPlaying") == true then
+            data.playing[#data.playing + 1] = {
+                path = slashPath(inst), id = safeGet(inst, "SoundId"), volume = safeGet(inst, "Volume"),
+                looped = safeGet(inst, "Looped"), position = safeGet(inst, "TimePosition"),
+                length = safeGet(inst, "TimeLength"),
+            }
+        end
+        if class == "Model" and #data.entities < 400 then
+            local entityId = inst:GetAttribute("EntityId")
+            if entityId ~= nil then
+                local primary = inst.PrimaryPart
+                data.entities[#data.entities + 1] = {
+                    path = slashPath(inst), id = entityId, attrs = attrString(inst, 40) or "",
+                    position = primary and primary.Position or nil,
+                    mode = inst:GetAttribute("Mode"), gamemode = inst:GetAttribute("Gamemode"),
+                    alive = inst:GetAttribute("Alive"),
+                }
+            end
+        end
+        local props = ASSET_PROPS[class]
+        if props and #data.assetOrder < CONFIG.MaxAssets then
+            for _, prop in ipairs(props) do
+                local value = safeGet(inst, prop)
+                if type(value) == "string" and value ~= "" then
+                    local entry = data.assets[value]
+                    if entry then
+                        entry.count = entry.count + 1
+                    elseif #data.assetOrder < CONFIG.MaxAssets then
+                        data.assets[value] = { count = 1, class = class, prop = prop, example = slashPath(inst) }
+                        data.assetOrder[#data.assetOrder + 1] = value
+                    end
+                end
+            end
+        end
+    end
+
+    for _, name in ipairs(CONFIG.TreeRoots) do
+        local root = service(name)
+        if root then
+            local ok, descendants = pcall(root.GetDescendants, root)
+            if ok then
+                for _, inst in ipairs(descendants) do
+                    if data.total >= CONFIG.MaxScanInstances then break end
+                    pcall(consider, inst)
+                    if data.total % 3000 == 0 then task.wait() end
+                end
+            end
+        end
+    end
+
+    if getscripts then
+        pcall(function() for _, inst in ipairs(getscripts()) do addScript(inst) end end)
+    end
+    if getloadedmodules then
+        pcall(function()
+            for _, inst in ipairs(getloadedmodules()) do
+                addScript(inst)
+                data.loaded[#data.loaded + 1] = inst
+            end
+        end)
+    end
+    if CONFIG.ScanNil and getnilinstances then
+        pcall(function()
+            for _, inst in ipairs(getnilinstances()) do
+                data.total = data.total + 1
+                if REMOTE_CLASSES[inst.ClassName] and not seenRemote[inst] then
+                    seenRemote[inst] = true
+                    data.remotes[#data.remotes + 1] = {
+                        inst = inst, name = inst.Name, class = inst.ClassName, path = getPath(inst), full = fullName(inst),
+                    }
+                end
+                addScript(inst)
+            end
+        end)
+    end
+
+    table.sort(data.scripts, function(a, b) return a.path < b.path end)
+    table.sort(data.remotes, function(a, b) return a.path < b.path end)
+    logConsole(string.format("census: %d instances, %d scripts, %d remotes", data.total, #data.scripts, #data.remotes))
+    census = data
+    return data
+end
+
+-- ═════════════ SECTIONS ═════════════
+local function sectionMeta()
+    local out = {}
+    local function add(label, getter)
+        local ok, value = pcall(getter)
+        out[#out + 1] = string.format("%-24s: %s", label, ok and tostring(value) or "unavailable")
+    end
+    add("Game name", resolveGameName)
+    add("Place ID", function() return game.PlaceId end)
+    add("Universe ID (GameId)", function() return game.GameId end)
+    add("Job ID", function() return game.JobId end)
+    add("Place version", function() return game.PlaceVersion end)
+    add("Private server ID", function() return game.PrivateServerId end)
+    add("Private server owner", function() return game.PrivateServerOwnerId end)
+    add("Creator ID", function() return game.CreatorId end)
+    add("Creator type", function() return game.CreatorType end)
+    add("Max players", function() return Players.MaxPlayers end)
+    add("Players in server", function() return #Players:GetPlayers() end)
+    add("Server uptime (s)", function() return Workspace.DistributedGameTime end)
+    add("Locale", function() return LocalizationService.RobloxLocaleId end)
+    add("Is Studio", function() return RunService:IsStudio() end)
+    add("Touch enabled", function() return UserInputService.TouchEnabled end)
+    add("Keyboard enabled", function() return UserInputService.KeyboardEnabled end)
+    add("Gamepad enabled", function() return UserInputService.GamepadEnabled end)
+    add("Viewport size", function() return tostring(Workspace.CurrentCamera.ViewportSize) end)
+    add("Ping (ms)", function()
+        return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+    end)
+    add("FPS (one frame)", function() return math.floor(1 / RunService.RenderStepped:Wait()) end)
+
+    out[#out + 1] = ""
+    out[#out + 1] = "NOTE: ServerScriptService and ServerStorage will show 0 or near-0 children in this dump no"
+    out[#out + 1] = "matter how much server-side code the game actually has. That's a real Roblox security"
+    out[#out + 1] = "boundary, not a gap in this dumper - the client is never sent their contents. Don't read an"
+    out[#out + 1] = "empty result there as \"this game has no server logic\"."
+
+    local okInfo, info = pcall(function() return MarketplaceService:GetProductInfo(game.PlaceId) end)
+    if okInfo and type(info) == "table" then
+        dumpMeta.creator = info.Creator
+        out[#out + 1] = ""
+        out[#out + 1] = "-- Marketplace product info"
+        local keys = {}
+        for key in pairs(info) do keys[#keys + 1] = tostring(key) end
+        table.sort(keys)
+        for _, key in ipairs(keys) do
+            out[#out + 1] = string.format("%-24s: %s", key, limitText(toCode(info[key]), 500))
+        end
+    end
+
+    if CONFIG.UseHttp then
+        out[#out + 1] = ""
+        out[#out + 1] = "-- Universe details (games.roblox.com)"
+        local body, status = httpRequest("https://games.roblox.com/v1/games?universeIds=" .. tostring(game.GameId))
+        local data = nil
+        if body then
+            local okJson, decoded = pcall(function() return HttpService:JSONDecode(body) end)
+            if okJson and type(decoded) == "table" and type(decoded.data) == "table" then
+                data = decoded.data[1]
+            end
+        end
+        if type(data) == "table" then
+            local keys = {}
+            for key in pairs(data) do keys[#keys + 1] = tostring(key) end
+            table.sort(keys)
+            for _, key in ipairs(keys) do
+                out[#out + 1] = string.format("%-24s: %s", key, limitText(toCode(data[key]), 500))
+            end
+        else
+            out[#out + 1] = "unavailable (" .. tostring(status) .. ")"
+        end
+    end
+    return table.concat(out, "\n")
+end
+
+local CAPABILITIES = {
+    "decompile", "getscripts", "getloadedmodules", "getnilinstances", "getinstances", "getgc", "getreg", "filtergc",
+    "hookfunction", "hookmetamethod", "getrawmetatable", "setrawmetatable", "setreadonly", "isreadonly",
+    "newcclosure", "clonefunction", "checkcaller", "getcallingscript", "getnamecallmethod", "setnamecallmethod",
+    "getconnections", "getcallbackvalue", "firesignal", "fireclickdetector", "firetouchinterest",
+    "fireproximityprompt", "islclosure", "iscclosure", "isexecutorclosure",
+    "debug.getupvalues", "debug.getupvalue", "debug.setupvalue", "debug.getconstants", "debug.getconstant",
+    "debug.setconstant", "setconstant", "debug.getprotos", "debug.getstack", "debug.info", "getupvalues", "getconstants", "getprotos",
+    "getscriptbytecode", "getscripthash", "getscriptclosure", "getsenv", "getrenv", "getgenv",
+    "gethui", "cloneref", "compareinstances", "getthreadidentity", "setthreadidentity",
+    "request", "http_request", "WebSocket", "Drawing", "setclipboard", "toclipboard",
+    "writefile", "readfile", "appendfile", "listfiles", "isfile", "isfolder", "makefolder", "delfile",
+    "loadstring", "queue_on_teleport", "saveinstance", "identifyexecutor", "getexecutorname",
+    "setfflag", "getfflag", "sethiddenproperty", "gethiddenproperty", "setscriptable", "isscriptable",
+    "mouse1click", "keypress", "crypt", "base64_encode", "lz4compress",
+}
+
+local function sectionExecutor()
+    local out = {}
+    local name, version = "unknown", ""
+    if identifyexecutor then
+        local ok, n, v = pcall(identifyexecutor)
+        if ok then name, version = tostring(n), tostring(v or "") end
+    elseif getexecutorname then
+        local ok, n = pcall(getexecutorname)
+        if ok then name = tostring(n) end
+    end
+    out[#out + 1] = string.format("Executor : %s %s", name, version)
+    if getthreadidentity then
+        local ok, identity = pcall(getthreadidentity)
+        if ok then out[#out + 1] = "Thread identity : " .. tostring(identity) end
+    end
+    out[#out + 1] = ""
+    local supported, missing = 0, 0
+    for _, fnName in ipairs(CAPABILITIES) do
+        local present = resolveGlobal(fnName) ~= nil
+        if present then supported = supported + 1 else missing = missing + 1 end
+        out[#out + 1] = string.format("[%s] %s", present and "x" or " ", fnName)
+    end
+    table.insert(out, 3, string.format("Supported : %d / %d", supported, supported + missing))
+    return table.concat(out, "\n")
+end
+
+local SERVICE_PROPS = {
+    { "Workspace", { "Gravity", "StreamingEnabled", "StreamingMinRadius", "StreamingTargetRadius",
+        "FallenPartsDestroyHeight", "AllowThirdPartySales", "PhysicsSteppingMethod", "SignalBehavior",
+        "GlobalWind", "ClientAnimatorThrottling", "AirDensity", "Retargeting" } },
+    { "Lighting", { "Ambient", "OutdoorAmbient", "Brightness", "ClockTime", "TimeOfDay", "FogColor", "FogStart",
+        "FogEnd", "GlobalShadows", "Technology", "EnvironmentDiffuseScale", "EnvironmentSpecularScale",
+        "ExposureCompensation" } },
+    { "Players", { "RespawnTime", "CharacterAutoLoads", "MaxPlayers", "PreferredPlayers", "BubbleChat" } },
+    { "StarterPlayer", { "CharacterWalkSpeed", "CharacterJumpPower", "CharacterJumpHeight", "CharacterMaxHealth",
+        "CharacterUseJumpPower", "CameraMode", "DevCameraOcclusionMode", "DevComputerMovementMode",
+        "DevTouchMovementMode", "LoadCharacterAppearance", "HealthDisplayDistance", "NameDisplayDistance",
+        "EnableMouseLockOption", "AutoJumpEnabled", "UserEmotesEnabled" } },
+    { "StarterGui", { "ShowDevelopmentGui", "ScreenOrientation", "VirtualCursorMode", "ResetPlayerGuiOnSpawn" } },
+    { "SoundService", { "AmbientReverb", "DistanceFactor", "DopplerScale", "RolloffScale", "RespectFilteringEnabled" } },
+    { "TextChatService", { "ChatVersion", "CreateDefaultTextChannels", "CreateDefaultCommands" } },
+    { "HttpService", { "HttpEnabled" } },
+    { "ReplicatedStorage", {} },
+    { "ReplicatedFirst", {} },
+    { "Teams", {} },
+}
+
+local function sectionProps()
+    local out = {}
+    for _, entry in ipairs(SERVICE_PROPS) do
+        local svc = service(entry[1])
+        if svc then
+            out[#out + 1] = "[" .. entry[1] .. "]"
+            for _, prop in ipairs(entry[2]) do
+                local ok, value = pcall(function() return svc[prop] end)
+                if ok then
+                    out[#out + 1] = string.format("  %-28s = %s", prop, limitText(fmtValue(value), 120))
+                end
+            end
+            local attrs = attrString(svc, 40)
+            if attrs then out[#out + 1] = "  attributes: " .. attrs end
+            out[#out + 1] = ""
+        end
+    end
+
+    local camera = Workspace and Workspace.CurrentCamera
+    if camera then
+        out[#out + 1] = "[CurrentCamera]"
+        for _, prop in ipairs({ "CameraType", "FieldOfView", "CameraSubject", "NearPlaneZ", "ViewportSize" }) do
+            local value = safeGet(camera, prop)
+            if value ~= nil then
+                out[#out + 1] = string.format("  %-28s = %s", prop, limitText(fmtValue(value), 120))
+            end
+        end
+        out[#out + 1] = ""
+    end
+
+    local terrain = Workspace and Workspace:FindFirstChildOfClass("Terrain")
+    if terrain then
+        out[#out + 1] = "[Terrain]"
+        for _, prop in ipairs({ "WaterColor", "WaterReflectance", "WaterTransparency", "WaterWaveSize", "WaterWaveSpeed", "Decoration" }) do
+            local value = safeGet(terrain, prop)
+            if value ~= nil then
+                out[#out + 1] = string.format("  %-28s = %s", prop, limitText(fmtValue(value), 120))
+            end
+        end
+        out[#out + 1] = ""
+    end
+
+    if PhysicsService then
+        local ok, groups = pcall(function() return PhysicsService:GetRegisteredCollisionGroups() end)
+        if ok and type(groups) == "table" then
+            out[#out + 1] = "[Collision groups]"
+            for _, group in ipairs(groups) do
+                out[#out + 1] = string.format("  %s (id=%s, mask=%s)", tostring(group.name), tostring(group.id), tostring(group.mask))
+            end
+        end
+    end
+    return table.concat(out, "\n")
+end
+
+local HUMANOID_PROPS = { "WalkSpeed", "JumpPower", "JumpHeight", "UseJumpPower", "Health", "MaxHealth",
+    "HipHeight", "AutoRotate", "RigType", "DisplayDistanceType", "Sit" }
+
+local function describeHumanoid(humanoid, pad, out)
+    local parts = {}
+    for _, prop in ipairs(HUMANOID_PROPS) do
+        local value = safeGet(humanoid, prop)
+        if value ~= nil then parts[#parts + 1] = prop .. "=" .. fmtValue(value) end
+    end
+    out[#out + 1] = pad .. "humanoid: " .. table.concat(parts, ", ")
+end
+
+local function sectionPlayers()
+    local out = {}
+    local list = Players:GetPlayers()
+    out[#out + 1] = string.format("Players in server: %d / %s", #list, tostring(Players.MaxPlayers))
+    out[#out + 1] = ""
+    for _, player in ipairs(list) do
+        local isLocal = player == LocalPlayer
+        out[#out + 1] = string.format("[%s]%s  display=%s  userId=%s  team=%s  accountAge=%s",
+            player.Name, isLocal and " (LOCAL)" or "", tostring(player.DisplayName), tostring(player.UserId),
+            player.Team and player.Team.Name or "none", tostring(player.AccountAge))
+        local attrs = attrString(player, 30)
+        if attrs then out[#out + 1] = "  attributes: " .. attrs end
+
+        local leaderstats = player:FindFirstChild("leaderstats")
+        if leaderstats then
+            local values = {}
+            for _, child in ipairs(leaderstats:GetChildren()) do
+                values[#values + 1] = child.Name .. "=" .. fmtValue(safeGet(child, "Value"))
+            end
+            out[#out + 1] = "  leaderstats: " .. table.concat(values, ", ")
+        end
+
+        local character = player.Character
+        if character then
+            local humanoid = character:FindFirstChildOfClass("Humanoid")
+            if humanoid then describeHumanoid(humanoid, "  ", out) end
+            local root = character:FindFirstChild("HumanoidRootPart")
+            if root then out[#out + 1] = "  position: " .. fmtValue(safeGet(root, "Position")) end
+            local names = {}
+            for _, child in ipairs(character:GetChildren()) do
+                if child:IsA("Tool") or child:IsA("Accessory") then
+                    names[#names + 1] = child.Name .. "[" .. child.ClassName .. "]"
+                end
+            end
+            if #names > 0 then out[#out + 1] = "  equipped/worn: " .. table.concat(names, ", ") end
+            local charAttrs = attrString(character, 30)
+            if charAttrs then out[#out + 1] = "  character attributes: " .. charAttrs end
+        else
+            out[#out + 1] = "  no character"
+        end
+
+        if isLocal then
+            local backpack = player:FindFirstChildOfClass("Backpack")
+            if backpack then
+                out[#out + 1] = "  backpack:"
+                for _, tool in ipairs(backpack:GetChildren()) do
+                    out[#out + 1] = string.format("    %s [%s]%s", tool.Name, tool.ClassName,
+                        attrString(tool, 20) and ("  attrs{" .. attrString(tool, 20) .. "}") or "")
+                end
+            end
+            local playerGui = player:FindFirstChildOfClass("PlayerGui")
+            if playerGui then
+                out[#out + 1] = "  PlayerGui:"
+                for _, child in ipairs(playerGui:GetChildren()) do
+                    local okCount, descendants = pcall(child.GetDescendants, child)
+                    out[#out + 1] = string.format("    %s [%s]  enabled=%s  displayOrder=%s  descendants=%s",
+                        child.Name, child.ClassName, tostring(safeGet(child, "Enabled")),
+                        tostring(safeGet(child, "DisplayOrder")), okCount and tostring(#descendants) or "?")
+                end
+            end
+        end
+        out[#out + 1] = ""
+    end
+    return table.concat(out, "\n")
+end
+
+-- instance tree -----------------------------------------------------------
+local CLASS_PROPS = {
+    Sound = { "SoundId", "Volume", "Looped" }, Animation = { "AnimationId" },
+    Decal = { "Texture" }, Texture = { "Texture" },
+    MeshPart = { "MeshId", "TextureID" }, SpecialMesh = { "MeshId", "TextureId" },
+    ImageLabel = { "Image" }, ImageButton = { "Image" },
+    TextLabel = { "Text" }, TextButton = { "Text" }, TextBox = { "PlaceholderText" },
+    ScreenGui = { "Enabled", "DisplayOrder" },
+    Tool = { "ToolTip", "CanBeDropped", "RequiresHandle" },
+    Humanoid = { "WalkSpeed", "JumpPower", "Health", "MaxHealth", "HipHeight" },
+    ProximityPrompt = { "ActionText", "ObjectText", "HoldDuration", "MaxActivationDistance" },
+    ClickDetector = { "MaxActivationDistance" },
+    SpawnLocation = { "Position", "Neutral", "TeamColor" },
+    Seat = { "Position" }, VehicleSeat = { "Position", "MaxSpeed" },
+    Team = { "TeamColor", "AutoAssignable" }, ParticleEmitter = { "Texture" },
+}
+
+local treeNodes = 0
+
+local function nodeExtras(inst)
+    local parts = {}
+    local class = inst.ClassName
+    local rule = CLASS_PROPS[class]
+    if rule then
+        for _, prop in ipairs(rule) do
+            local value = safeGet(inst, prop)
+            if value ~= nil and value ~= "" then
+                parts[#parts + 1] = prop .. "=" .. limitText(fmtValue(value), 70)
+            end
+        end
+    end
+    local okValue, isValue = pcall(inst.IsA, inst, "ValueBase")
+    if okValue and isValue then
+        parts[#parts + 1] = "value=" .. limitText(fmtValue(safeGet(inst, "Value")), 70)
+    end
+    if class == "Script" or class == "LocalScript" or class == "ModuleScript" then
+        if safeGet(inst, "Disabled") == true then parts[#parts + 1] = "disabled" end
+    end
+    local attrs = attrString(inst, 12)
+    if attrs then parts[#parts + 1] = "attrs{" .. attrs .. "}" end
+    if CollectionService then
+        local okTags, tags = pcall(CollectionService.GetTags, CollectionService, inst)
+        if okTags and type(tags) == "table" and #tags > 0 then
+            parts[#parts + 1] = "tags{" .. table.concat(tags, ",") .. "}"
+        end
+    end
+    if #parts == 0 then return "" end
+    return "  " .. table.concat(parts, " | ")
+end
+
+local function walkTree(inst, depth, maxDepth, childCap, out)
+    local ok, children = pcall(inst.GetChildren, inst)
+    if not ok or #children == 0 then return end
+    if depth > maxDepth then
+        out[#out + 1] = string.rep("  ", depth) .. string.format("... %d children not expanded", #children)
+        return
+    end
+
+    local groups, order = {}, {}
+    for _, child in ipairs(children) do
+        local key = child.Name .. "|" .. child.ClassName
+        local group = groups[key]
+        if not group then
+            group = { first = child, count = 0, list = {} }
+            groups[key] = group
+            order[#order + 1] = key
+        end
+        group.count = group.count + 1
+        if group.count <= CONFIG.GroupThreshold then
+            group.list[#group.list + 1] = child
+        end
+    end
+
+    local shown = 0
+    local hidden = 0
+    for _, key in ipairs(order) do
+        local group = groups[key]
+        local collapsed = group.count > CONFIG.GroupThreshold
+        local items = collapsed and { group.first } or group.list
+        if collapsed then hidden = hidden + (group.count - 1) end
+        for _, child in ipairs(items) do
+            if shown >= childCap or treeNodes >= CONFIG.TreeMaxNodes then
+                hidden = hidden + 1
+            else
+                shown = shown + 1
+                treeNodes = treeNodes + 1
+                local suffix = collapsed and string.format("  (x%d same name/class, first shown)", group.count) or ""
+                out[#out + 1] = string.format("%s%s [%s]%s%s", string.rep("  ", depth), child.Name,
+                    child.ClassName, suffix, nodeExtras(child))
+                if treeNodes % 1500 == 0 then task.wait() end
+                walkTree(child, depth + 1, maxDepth, childCap, out)
+            end
+        end
+    end
+    if hidden > 0 then
+        out[#out + 1] = string.rep("  ", depth) .. string.format("... +%d more siblings hidden (caps/grouping)", hidden)
+    end
+end
+
+local function sectionTree(ctx)
+    local out = {}
+    treeNodes = 0
+    for index, name in ipairs(CONFIG.TreeRoots) do
+        local root = service(name)
+        if root then
+            out[#out + 1] = string.format("%s [%s]%s", root.Name, root.ClassName, nodeExtras(root))
+            if name == "Workspace" then
+                walkTree(root, 1, CONFIG.WorkspaceDepth, CONFIG.WorkspaceChildCap, out)
+            else
+                walkTree(root, 1, CONFIG.TreeDepth, CONFIG.ChildCap, out)
+            end
+            out[#out + 1] = ""
+        end
+        ctx.progress(index / #CONFIG.TreeRoots)
+    end
+    if CONFIG.ScanNil and getnilinstances then
+        local ok, list = pcall(getnilinstances)
+        if ok and type(list) == "table" then
+            out[#out + 1] = string.format("nil-parented instances (%d, first 400)", #list)
+            for index, inst in ipairs(list) do
+                if index > 400 then break end
+                out[#out + 1] = string.format("  %s [%s]%s", inst.Name, inst.ClassName, nodeExtras(inst))
+            end
+        end
+    end
+    out[#out + 1] = string.format("-- tree nodes printed: %d (cap %d)", treeNodes, CONFIG.TreeMaxNodes)
+    return table.concat(out, "\n")
+end
+
+-- scripts + remotes -------------------------------------------------------
+local function sectionScripts(ctx)
+    if not decompile then return "decompile() unavailable in this executor" end
+    local data = runCensus()
+    sources = {}
+    local out = {}
+    local success, failed, duplicates = 0, 0, 0
+    local seenHash = {}
+    for index, item in ipairs(data.scripts) do
+        local obj = item.obj
+        local duplicateOf = nil
+        if item.hash then
+            local key = item.class .. ":" .. tostring(item.hash)
+            if seenHash[key] then
+                duplicateOf = seenHash[key]
+            else
+                seenHash[key] = item.path
+            end
+        end
+        local okDecompile, source = false, nil
+        if not duplicateOf then
+            okDecompile, source = safeDecompile(obj)
+        end
+
+        local meta = { "class=" .. item.class }
+        if item.class ~= "ModuleScript" then
+            meta[#meta + 1] = "disabled=" .. tostring(safeGet(obj, "Disabled"))
+        end
+        if item.class == "Script" then
+            meta[#meta + 1] = "runContext=" .. tostring(safeGet(obj, "RunContext"))
+        end
+        if getscripthash then
+            local okHash, hash = pcall(getscripthash, obj)
+            if okHash and hash then meta[#meta + 1] = "hash=" .. limitText(hash, 16) end
+        end
+        if getscriptbytecode then
+            local okBytes, bytecode = pcall(getscriptbytecode, obj)
+            if okBytes and type(bytecode) == "string" then meta[#meta + 1] = "bytecode=" .. #bytecode .. "b" end
+        end
+
+        if item.default then meta[#meta + 1] = "roblox-default" end
+        if duplicateOf then
+            duplicates = duplicates + 1
+            out[#out + 1] = string.format(
+                "--------------------------------------------------------------------\n"
+                    .. "-- SCRIPT PATH : %s\n"
+                    .. "--------------------------------------------------------------------\n"
+                    .. "-- META : %s\n-- duplicate of %s (same hash), source omitted\n",
+                item.path, table.concat(meta, " | "), duplicateOf)
+        elseif okDecompile and type(source) == "string" and #source > 0 then
+            success = success + 1
+            if not item.default then
+                sources[#sources + 1] = { path = item.path, source = source }
+            end
+            meta[#meta + 1] = "lines=" .. countLines(source)
+            out[#out + 1] = string.format(
+                "--------------------------------------------------------------------\n"
+                    .. "-- SCRIPT PATH : %s\n"
+                    .. "--------------------------------------------------------------------\n"
+                    .. "-- META : %s\n%s\n",
+                item.path, table.concat(meta, " | "), source)
+        else
+            failed = failed + 1
+            local reason = (not okDecompile) and tostring(source) or (source == "timeout" and "timeout" or "Empty source returned")
+            out[#out + 1] = string.format(
+                "--------------------------------------------------------------------\n"
+                    .. "-- SCRIPT PATH : %s [DECOMPILATION FAILED]\n"
+                    .. "--------------------------------------------------------------------\n"
+                    .. "-- META : %s\n-- [!] Error: %s\n",
+                item.path, table.concat(meta, " | "), reason)
+        end
+        ctx.progress(index / #data.scripts)
+        if index % 5 == 0 then
+            logConsole(string.format("scripts %d/%d (%s)", index, #data.scripts, obj.Name))
+            task.wait()
+        end
+    end
+    table.insert(out, 1, string.format("Decompiled OK: %d | Failed: %d | Duplicates skipped: %d | Total: %d\n", success, failed, duplicates, #data.scripts))
+    return table.concat(out, "\n")
+end
+
+local function splitLines(text)
+    local lines = {}
+    for line in string.gmatch(text .. "\n", "(.-)\n") do
+        lines[#lines + 1] = line
+    end
+    return lines
+end
+
+local function sectionRemotes(ctx)
+    local data = runCensus()
+    local out = {}
+    local byClass = {}
+    for _, record in ipairs(data.remotes) do
+        byClass[record.class] = (byClass[record.class] or 0) + 1
+    end
+    local summary = {}
+    for class, count in pairs(byClass) do summary[#summary + 1] = class .. "=" .. count end
+    table.sort(summary)
+    out[#out + 1] = string.format("Remotes found: %d  (%s)", #data.remotes, table.concat(summary, ", "))
+    out[#out + 1] = sources and "Usage snippets: from decompiled scripts" or "Usage snippets: unavailable (enable SCRIPTS to get them)"
+    out[#out + 1] = ""
+
+    local lineCache = {}
+    for index, record in ipairs(data.remotes) do
+        local inst = record.inst
+        out[#out + 1] = string.format("[%d] %s  (%s)", index, record.name, record.class)
+        out[#out + 1] = "    path       : " .. record.path
+        out[#out + 1] = "    full name  : " .. record.full
+        local attrs = attrString(inst, 20)
+        if attrs then out[#out + 1] = "    attributes : " .. attrs end
+
+        -- a ready-to-paste intercept snippet for this exact remote - generated from its known path only,
+        -- no live capture involved, works for any remote whether or not it ever fires while dumping
+        if record.class == "RemoteEvent" or record.class == "UnreliableRemoteEvent" or record.class == "RemoteFunction" then
+            local method = record.class == "RemoteFunction" and "InvokeServer" or "FireServer"
+            out[#out + 1] = "    intercept snippet:"
+            out[#out + 1] = string.format([[
+      local Event = %s
+      local original; original = hookmetamethod(game, "__namecall", function(...)
+          local self = ...
+          if rawequal(self, Event) and getnamecallmethod() == "%s" then
+              print("Intercepted " .. Event.Name .. ":%s()", ...)
+          end
+          return original(...)
+      end)]], record.path, method, method)
+        end
+
+        -- listeners registered on the client
+        if getconnections then
+            local signal = nil
+            if record.class == "RemoteEvent" or record.class == "UnreliableRemoteEvent" then
+                signal = safeGet(inst, "OnClientEvent")
+            elseif record.class == "BindableEvent" then
+                signal = safeGet(inst, "Event")
+            end
+            if signal then
+                local ok, list = pcall(getconnections, signal)
+                if ok and type(list) == "table" then
+                    out[#out + 1] = string.format("    listeners  : %d", #list)
+                    for listenerIndex, connection in ipairs(list) do
+                        if listenerIndex > 5 then break end
+                        local fn = nil
+                        pcall(function() fn = connection.Function end)
+                        out[#out + 1] = "      - " .. (type(fn) == "function" and describeFunction(fn) or "no Lua function")
+                    end
+                end
+            end
+        end
+        if getcallbackvalue and record.class == "RemoteFunction" then
+            local ok, callback = pcall(getcallbackvalue, inst, "OnClientInvoke")
+            if ok and type(callback) == "function" then
+                out[#out + 1] = "    OnClientInvoke: " .. describeFunction(callback)
+            end
+        end
+
+        -- static usage from decompiled sources (real remotes only, strict patterns)
+        if sources and #record.name >= 3 and (record.class == "RemoteEvent" or record.class == "RemoteFunction"
+            or record.class == "UnreliableRemoteEvent") then
+            local escaped = (record.name:gsub("%p", "%%%0"))
+            local patterns = {
+                "%." .. escaped .. ":FireServer", "%." .. escaped .. ":InvokeServer",
+                "%." .. escaped .. "%.OnClientEvent", "%." .. escaped .. "%.OnClientInvoke",
+                'WaitForChild%("' .. escaped .. '"', 'FindFirstChild%("' .. escaped .. '"',
+                '%["' .. escaped .. '"%]',
+            }
+            local function matches(text)
+                for _, pattern in ipairs(patterns) do
+                    if text:find(pattern) then return true end
+                end
+                return false
+            end
+            local refs, snippets = {}, {}
+            for _, entry in ipairs(sources) do
+                if matches(entry.source) then
+                    refs[#refs + 1] = entry.path
+                    if #snippets < 6 then
+                        local lines = lineCache[entry.path]
+                        if not lines then
+                            lines = splitLines(entry.source)
+                            lineCache[entry.path] = lines
+                        end
+                        for lineIndex, line in ipairs(lines) do
+                            if matches(line) then
+                                snippets[#snippets + 1] = string.format("%s:%d  %s", entry.path, lineIndex,
+                                    limitText(line:match("^%s*(.-)%s*$"), 160))
+                                if #snippets >= 6 then break end
+                            end
+                        end
+                    end
+                end
+            end
+            if #refs > 0 then
+                out[#out + 1] = "    referenced : " .. limitText(table.concat(refs, ", "), 600)
+                for _, snippet in ipairs(snippets) do
+                    out[#out + 1] = "      > " .. snippet
+                end
+            end
+        end
+        out[#out + 1] = ""
+        if index % 20 == 0 then
+            ctx.progress(index / #data.remotes)
+            task.wait()
+        end
+    end
+    return table.concat(out, "\n")
+end
+
+-- module exports ------------------------------------------------------------
+local function emitValue(out, budget, indent, label, value, depth, seen)
+    if budget.lines >= CONFIG.ExportMaxLines then return end
+    local pad = string.rep("  ", indent)
+    local function add(text)
+        budget.lines = budget.lines + 1
+        out[#out + 1] = pad .. text
+    end
+    local kind = typeof(value)
+    if kind == "table" then
+        if seen[value] then
+            add(label .. "<cycle>")
+            return
+        end
+        local keys = {}
+        for key in pairs(value) do keys[#keys + 1] = key end
+        table.sort(keys, function(a, b)
+            local ta, tb = type(a), type(b)
+            if ta == tb and (ta == "number" or ta == "string") then return a < b end
+            return ta < tb
+        end)
+        add(label .. "{" .. #keys .. " entries}")
+        if depth >= CONFIG.ExportDepth then
+            add("  ... (max depth)")
+            return
+        end
+        seen[value] = true
+        for i, key in ipairs(keys) do
+            if i > CONFIG.ExportMaxKeys then
+                add(string.format("  ... +%d more keys", #keys - CONFIG.ExportMaxKeys))
+                break
+            end
+            emitValue(out, budget, indent + 1, fmtKey(key) .. " = ", value[key], depth + 1, seen)
+        end
+        seen[value] = nil
+    elseif kind == "function" then
+        add(label .. describeFunction(value))
+    else
+        add(label .. limitText(fmtValue(value), 160))
+    end
+end
+
+local function sectionModules(ctx)
+    if not getloadedmodules then return "getloadedmodules() unavailable in this executor" end
+    local data = runCensus()
+    local out = {}
+    local shown = 0
+    for index, module in ipairs(data.loaded) do
+        local path = slashPath(module)
+        local first = string.match(path, "^[^/]+")
+        if first ~= "CoreGui" and first ~= "CorePackages" then
+            shown = shown + 1
+            out[#out + 1] = "=== " .. path
+            local ok, result = pcall(require, module)
+            if ok then
+                -- require() can hand back a fresh, disconnected copy instead of the one the game's
+                -- own live scripts use - calling it twice and comparing catches this directly, same
+                -- technique that found real bugs in three scripts this session. A table with ONLY
+                -- functions (no other fields) is usually safe via require() either way; one with
+                -- other fields is where a disconnected copy actually causes silent failures.
+                local ok2, result2 = pcall(require, module)
+                local sameRef = ok2 and result2 == result
+                local hasNonFunctionFields = false
+                if type(result) == "table" then
+                    for _, value in pairs(result) do
+                        if type(value) ~= "function" then hasNonFunctionFields = true; break end
+                    end
+                end
+                if type(result) == "table" then
+                    if sameRef then
+                        out[#out + 1] = "  require() consistency: SAME object both times"
+                            .. (hasNonFunctionFields and " (holds non-function fields - still verify liveness with getgc if a script needs real-time state from this)" or " (all-function table - safe to require() directly)")
+                    else
+                        out[#out + 1] = "  require() consistency: DIFFERENT objects each call - this executor gives a fresh copy every time."
+                            .. " A script needing LIVE state from this module MUST find it via getgc, not require()."
+                    end
+                end
+                local budget = { lines = 0 }
+                emitValue(out, budget, 1, "return ", result, 0, {})
+                if budget.lines >= CONFIG.ExportMaxLines then
+                    out[#out + 1] = "  ... (export truncated at line cap)"
+                end
+            else
+                out[#out + 1] = "  require failed: " .. limitText(tostring(result), 200)
+            end
+            out[#out + 1] = ""
+        end
+        if index % 10 == 0 then
+            ctx.progress(index / #data.loaded)
+            task.wait()
+        end
+    end
+    table.insert(out, 1, string.format("Loaded modules exported: %d\n", shown))
+    return table.concat(out, "\n")
+end
+
+local function describeUpvalue(value)
+    local kind = typeof(value)
+    if kind == "table" then
+        local keys = {}
+        for key, item in pairs(value) do
+            keys[#keys + 1] = fmtKey(key) .. ":" .. typeof(item)
+            if #keys >= 10 then break end
+        end
+        return "{" .. table.concat(keys, ", ") .. "}"
+    elseif kind == "function" then
+        return describeFunction(value)
+    end
+    return limitText(fmtValue(value), 100)
+end
+
+-- remote call sites via GC constants -------------------------------------
+local function sectionCallsites(ctx)
+    if not getgc then return "getgc() unavailable in this executor" end
+    local getConstants = (debug and debug.getconstants) or getconstants
+    if not getConstants then return "debug.getconstants() unavailable in this executor" end
+
+    local ok, objects = pcall(getgc)
+    if not ok or type(objects) ~= "table" then return "getgc() failed" end
+
+    -- best-effort: match a function's debug.info source id against scripts already decompiled by hash,
+    -- so each call site can be attributed to a real script path without guessing from text search
+    local hashToPath = {}
+    pcall(function()
+        local data = runCensus()
+        for _, item in ipairs(data.scripts) do
+            if item.hash then hashToPath[tostring(item.hash)] = item.path end
+        end
+    end)
+    local getUpvalues = (debug and debug.getupvalues) or getupvalues
+
+    local out = {}
+    local seenKeys = {}
+    local hits = 0
+    local checked = 0
+    for index, object in ipairs(objects) do
+        if type(object) == "function" and checked < CONFIG.GCMaxFunctions and hits < CONFIG.GCMaxHits then
+            checked = checked + 1
+            local skip = isexecutorclosure and isexecutorclosure(object)
+            local isLua = (not islclosure) or islclosure(object)
+            if not skip and isLua then
+                local okConst, constants = pcall(getConstants, object)
+                if okConst and type(constants) == "table" then
+                    local fire, invoke = false, false
+                    local strings = {}
+                    local seenString = {}
+                    for _, constant in pairs(constants) do
+                        if constant == "FireServer" then
+                            fire = true
+                        elseif constant == "InvokeServer" then
+                            invoke = true
+                        elseif type(constant) == "string" and #strings < 40 and not seenString[constant] then
+                            seenString[constant] = true
+                            strings[#strings + 1] = '"' .. limitText((constant:gsub("%c", " ")), 50) .. '"'
+                        end
+                    end
+                    if fire or invoke then
+                        local description = describeFunction(object)
+                        if not seenKeys[description] then
+                            seenKeys[description] = true
+                            hits = hits + 1
+                            out[#out + 1] = string.format("[%d] %s  (%s)", hits, description,
+                                (fire and "FireServer" or "") .. ((fire and invoke) and "+" or "") .. (invoke and "InvokeServer" or ""))
+                            out[#out + 1] = "    constants: " .. table.concat(strings, ", ")
+
+                            local okSource, source = pcall(debug.info, object, "s")
+                            if okSource and source then
+                                local path = hashToPath[tostring(source)]
+                                out[#out + 1] = "    source id : " .. tostring(source)
+                                    .. (path and ("  -> matches decompiled script: " .. path) or "  (no matching decompiled script found)")
+                            end
+
+                            if getUpvalues then
+                                local okUp, upvalues = pcall(getUpvalues, object)
+                                if okUp and type(upvalues) == "table" and next(upvalues) ~= nil then
+                                    out[#out + 1] = "    upvalues  :"
+                                    local shown = 0
+                                    for upIndex, upvalue in pairs(upvalues) do
+                                        shown = shown + 1
+                                        if shown > 10 then
+                                            out[#out + 1] = "      ..."
+                                            break
+                                        end
+                                        out[#out + 1] = string.format("      [%s] %s", tostring(upIndex), describeUpvalue(upvalue))
+                                    end
+                                end
+                            end
+                            out[#out + 1] = ""
+                        end
+                    end
+                end
+            end
+        end
+        if index % 600 == 0 then
+            ctx.progress(index / #objects)
+            task.wait()
+        end
+    end
+    table.insert(out, 1, string.format("Functions checked: %d | Remote call sites found: %d\n"
+        .. "(functions whose constants contain FireServer/InvokeServer; their string constants are usually action names)\n",
+        checked, hits))
+    return table.concat(out, "\n")
+end
+
+-- statistics + assets -------------------------------------------------------
+local function sectionStats()
+    local data = runCensus()
+    local out = {}
+    out[#out + 1] = string.format("Total instances scanned: %d", data.total)
+    out[#out + 1] = ""
+    out[#out + 1] = "-- Top classes"
+    local list = {}
+    for class, count in pairs(data.classes) do list[#list + 1] = { class = class, count = count } end
+    table.sort(list, function(a, b) return a.count > b.count end)
+    for index = 1, math.min(#list, 60) do
+        out[#out + 1] = string.format("  %-28s %d", list[index].class, list[index].count)
+    end
+
+    if CollectionService then
+        local ok, tags = pcall(CollectionService.GetAllTags, CollectionService)
+        if ok and type(tags) == "table" and #tags > 0 then
+            out[#out + 1] = ""
+            out[#out + 1] = string.format("-- CollectionService tags (%d)", #tags)
+            for index, tag in ipairs(tags) do
+                if index > 200 then break end
+                local okCount, tagged = pcall(CollectionService.GetTagged, CollectionService, tag)
+                out[#out + 1] = string.format("  %-28s %s", tag, okCount and tostring(#tagged) or "?")
+            end
+        end
+    end
+
+    out[#out + 1] = ""
+    out[#out + 1] = string.format("-- Asset index (%d unique, cap %d)", #data.assetOrder, CONFIG.MaxAssets)
+    for _, id in ipairs(data.assetOrder) do
+        local entry = data.assets[id]
+        out[#out + 1] = string.format("  %s  x%d  %s.%s  e.g. %s", id, entry.count, entry.class, entry.prop, entry.example)
+    end
+    return table.concat(out, "\n")
+end
+
+-- ═════════════ NETCALLS (static protocol extraction) ═════════════
+local function captureBlock(lines, start)
+    local depth = 0
+    local block = {}
+    for i = start, math.min(start + 14, #lines) do
+        local line = lines[i]
+        block[#block + 1] = trim(line)
+        local _, opens = string.gsub(line, "{", "")
+        local _, closes = string.gsub(line, "}", "")
+        depth = depth + opens - closes
+        if (opens > 0 or closes > 0) and depth <= 0 then break end
+    end
+    return table.concat(block, " ")
+end
+
+local function sortedKeys(map)
+    local keys = {}
+    for key in pairs(map) do keys[#keys + 1] = key end
+    table.sort(keys)
+    return keys
+end
+
+local function sectionNetcalls(ctx)
+    if not sources then
+        return "needs decompiled sources: enable the SCRIPTS section"
+    end
+    local actions, events, packets, calls = {}, {}, {}, {}
+    local function note(map, name, where)
+        local record = map[name]
+        if not record then
+            record = { count = 0, where = {} }
+            map[name] = record
+        end
+        record.count = record.count + 1
+        if #record.where < 4 then record.where[#record.where + 1] = where end
+    end
+
+    for index, entry in ipairs(sources) do
+        local lines = splitLines(entry.source)
+        for lineIndex, line in ipairs(lines) do
+            local where = entry.path .. ":" .. lineIndex
+            if line:find(":FireServer%(") or line:find(":InvokeServer%(") then
+                if #calls < 400 then calls[#calls + 1] = where .. "  " .. limitText(trim(line), 200) end
+            end
+            local actionName = line:match('%["a"%]%s*=%s*"([^"]+)"') or line:match('[%s{,]a%s*=%s*"([^"]+)"')
+                or line:match('[%.:]%s*[Ff]ire%w*%(%s*"([^"]+)"') or line:match('[%.:]%s*[Ss]end%w*%(%s*"([^"]+)"')
+                or line:match('[%.:]%s*[Ii]nvoke%w*%(%s*"([^"]+)"')
+            if actionName then note(actions, actionName, where) end
+            local eventName = line:match('%.on%("([%w_%-]+)"')
+            if eventName then note(events, eventName, where) end
+            if line:find("%.send%(") or line:find("%.state%(") or line:find(":FireServer%(") then
+                local block = captureBlock(lines, lineIndex)
+                local record = packets[block]
+                if not record then
+                    record = { count = 0, where = where }
+                    packets[block] = record
+                end
+                record.count = record.count + 1
+            end
+        end
+        if index % 10 == 0 then
+            ctx.progress(index / #sources)
+            task.wait()
+        end
+    end
+
+    local out = {}
+    local actionNames = sortedKeys(actions)
+    out[#out + 1] = string.format("== CLIENT -> SERVER ACTION NAMES (packet field a=...) : %d", #actionNames)
+    for _, name in ipairs(actionNames) do
+        local record = actions[name]
+        out[#out + 1] = string.format("  %-22s x%-3d %s", name, record.count, table.concat(record.where, ", "))
+    end
+    local eventNames = sortedKeys(events)
+    out[#out + 1] = ""
+    out[#out + 1] = string.format("== SERVER -> CLIENT EVENTS handled by name (Net.on) : %d", #eventNames)
+    for _, name in ipairs(eventNames) do
+        local record = events[name]
+        out[#out + 1] = string.format("  %-22s x%-3d %s", name, record.count, table.concat(record.where, ", "))
+    end
+
+    local blockList = {}
+    for block, record in pairs(packets) do
+        blockList[#blockList + 1] = { block = block, count = record.count, where = record.where }
+    end
+    table.sort(blockList, function(a, b) return a.where < b.where end)
+    out[#out + 1] = ""
+    out[#out + 1] = string.format("== PACKET SHAPES (send/state/FireServer argument blocks) : %d", #blockList)
+    for index, item in ipairs(blockList) do
+        if index > 300 then break end
+        out[#out + 1] = string.format("  %s  x%d\n      %s", item.where, item.count, limitText(item.block, 400))
+    end
+    out[#out + 1] = ""
+    out[#out + 1] = string.format("== DIRECT FireServer/InvokeServer CALL LINES : %d (cap 400)", #calls)
+    for _, line in ipairs(calls) do
+        out[#out + 1] = "  " .. line
+    end
+    return table.concat(out, "\n")
+end
+
+-- ═════════════ ENVIRONMENT ═════════════
+local function sectionEnvironment()
+    local out = {}
+    local genv = getgenv and getgenv() or nil
+    if type(genv) == "table" then
+        local names = {}
+        for key in pairs(genv) do
+            if type(key) == "string" and not string.find(key, "^YY") and not string.find(key, "^SPS") then
+                names[#names + 1] = key
+            end
+        end
+        table.sort(names)
+        out[#out + 1] = string.format("-- getgenv() keys (%d)", #names)
+        out[#out + 1] = limitText(table.concat(names, ", "), 6000)
+        out[#out + 1] = ""
+    end
+    for _, pair in ipairs({ { "shared", shared }, { "_G", _G } }) do
+        if type(pair[2]) == "table" then
+            local names = {}
+            for key, value in pairs(pair[2]) do
+                if not (type(key) == "string" and (string.find(key, "^YY") or string.find(key, "^SPS"))) then
+                    names[#names + 1] = tostring(key) .. ":" .. typeof(value)
+                end
+            end
+            table.sort(names)
+            out[#out + 1] = string.format("-- %s (%d keys)", pair[1], #names)
+            out[#out + 1] = limitText(table.concat(names, ", "), 2000)
+            out[#out + 1] = ""
+        end
+    end
+
+    local LogService = service("LogService")
+    if LogService then
+        local ok, history = pcall(function() return LogService:GetLogHistory() end)
+        if ok and type(history) == "table" then
+            out[#out + 1] = string.format("-- Output log (last %d of %d)", math.min(#history, 200), #history)
+            for index = math.max(1, #history - 199), #history do
+                local entry = history[index]
+                local kind = (tostring(entry.messageType):gsub("Enum.MessageType.", ""))
+                local message = (tostring(entry.message):gsub("%c", " "))
+                out[#out + 1] = string.format("  [%s] %s", kind, limitText(message, 220))
+            end
+            out[#out + 1] = ""
+        end
+    end
+
+    local CAS = service("ContextActionService")
+    if CAS then
+        local ok, bound = pcall(function() return CAS:GetAllBoundActionInfo() end)
+        if ok and type(bound) == "table" then
+            local names = sortedKeys(bound)
+            out[#out + 1] = string.format("-- Bound actions (%d)", #names)
+            for _, name in ipairs(names) do
+                local info = bound[name]
+                local inputs = {}
+                for _, inputType in ipairs(info.inputTypes or {}) do
+                    inputs[#inputs + 1] = tostring(inputType)
+                end
+                out[#out + 1] = string.format("  %-28s priority=%s inputs=%s", name,
+                    tostring(info.priority), limitText(table.concat(inputs, ","), 120))
+            end
+            out[#out + 1] = ""
+        end
+    end
+
+    if Stats then
+        local okTotal, total = pcall(function() return Stats:GetTotalMemoryUsageMb() end)
+        out[#out + 1] = "-- Memory (MB): total " .. (okTotal and string.format("%.1f", total) or "?")
+        local rows = {}
+        for _, tag in ipairs(Enum.DeveloperMemoryTag:GetEnumItems()) do
+            local ok, mb = pcall(function() return Stats:GetMemoryUsageMbForTag(tag) end)
+            if ok and type(mb) == "number" and mb > 0.1 then rows[#rows + 1] = { name = tag.Name, mb = mb } end
+        end
+        table.sort(rows, function(a, b) return a.mb > b.mb end)
+        for index, row in ipairs(rows) do
+            if index > 25 then break end
+            out[#out + 1] = string.format("  %-28s %.1f", row.name, row.mb)
+        end
+        out[#out + 1] = ""
+    end
+
+    local okSettings, userSettings = pcall(function() return UserSettings():GetService("UserGameSettings") end)
+    if okSettings and userSettings then
+        out[#out + 1] = "-- UserGameSettings"
+        for _, prop in ipairs({ "MasterVolume", "GraphicsQualityLevel", "SavedQualityLevel", "MouseSensitivity",
+            "ControlMode", "CameraMode", "RotationType", "ComputerMovementMode", "TouchMovementMode", "Fullscreen" }) do
+            local value = safeGet(userSettings, prop)
+            if value ~= nil then out[#out + 1] = string.format("  %-28s = %s", prop, fmtValue(value)) end
+        end
+    end
+    return table.concat(out, "\n")
+end
+
+-- ═════════════ INTERACTABLES / NPCS / GUI BUTTONS ═════════════
+local function sectionInteract()
+    local data = runCensus()
+    local out = {}
+    local byClass = {}
+    for _, item in ipairs(data.interact) do
+        byClass[item.class] = byClass[item.class] or {}
+        table.insert(byClass[item.class], item)
+    end
+    for _, class in ipairs(sortedKeys(byClass)) do
+        local list = byClass[class]
+        out[#out + 1] = string.format("== %s (%d)", class, #list)
+        for _, item in ipairs(list) do
+            out[#out + 1] = string.format("  %s%s%s", item.path,
+                item.position and ("  @ " .. fmtValue(item.position)) or "",
+                item.detail ~= "" and ("  | " .. item.detail) or "")
+        end
+        out[#out + 1] = ""
+    end
+    out[#out + 1] = string.format("== NON-PLAYER HUMANOIDS (%d)", #data.humanoids)
+    for _, item in ipairs(data.humanoids) do
+        out[#out + 1] = string.format("  %s  health=%s/%s walkSpeed=%s", item.path,
+            tostring(item.health), tostring(item.maxHealth), tostring(item.walkSpeed))
+    end
+    out[#out + 1] = ""
+    out[#out + 1] = string.format("== PLAYERGUI BUTTONS (%d, cap 400)", #data.buttons)
+    for _, item in ipairs(data.buttons) do
+        out[#out + 1] = string.format("  %s [%s] %s", item.path, item.class, limitText(item.text, 60))
+    end
+    return table.concat(out, "\n")
+end
+
+-- ═════════════ UPVALUES (module internals) ═════════════
+local function sectionUpvalues(ctx)
+    local getUpvalues = (debug and debug.getupvalues) or getupvalues
+    if not getUpvalues then return "debug.getupvalues() unavailable in this executor" end
+    if not getloadedmodules then return "getloadedmodules() unavailable in this executor" end
+    local data = runCensus()
+    local out = {}
+    local totalLines = 0
+    for index, module in ipairs(data.loaded) do
+        local path = slashPath(module)
+        local first = string.match(path, "^[^/]+")
+        if first ~= "CoreGui" and first ~= "CorePackages" and totalLines < 8000 then
+            local ok, result = pcall(require, module)
+            if ok and type(result) == "table" then
+                local header = false
+                local shownFunctions = 0
+                for key, value in pairs(result) do
+                    if type(value) == "function" and shownFunctions < 25 and not (iscclosure and iscclosure(value)) then
+                        local okUp, upvalues = pcall(getUpvalues, value)
+                        if okUp and type(upvalues) == "table" and next(upvalues) ~= nil then
+                            if not header then
+                                out[#out + 1] = "=== " .. path
+                                header = true
+                            end
+                            shownFunctions = shownFunctions + 1
+                            out[#out + 1] = string.format("  %s  %s", fmtKey(key), describeFunction(value))
+                            local shown = 0
+                            for upIndex, upvalue in pairs(upvalues) do
+                                shown = shown + 1
+                                if shown > 12 then
+                                    out[#out + 1] = "      ..."
+                                    break
+                                end
+                                out[#out + 1] = string.format("      [%s] %s", tostring(upIndex), describeUpvalue(upvalue))
+                            end
+                            totalLines = totalLines + shown + 1
+                        end
+                    end
+                end
+                if header then out[#out + 1] = "" end
+            end
+        end
+        if index % 10 == 0 then
+            ctx.progress(index / #data.loaded)
+            task.wait()
+        end
+    end
+    return table.concat(out, "\n")
+end
+
+-- ═════════════ STATE SNAPSHOT DIFF ═════════════
+local stateA, stateDiffText = nil, nil
+
+local function captureState()
+    local map = {}
+    local function put(key, value)
+        map[key] = limitText(fmtValue(value), 120)
+    end
+    local function attrs(prefix, inst)
+        local ok, list = pcall(inst.GetAttributes, inst)
+        if ok and type(list) == "table" then
+            for key, value in pairs(list) do put(prefix .. "@" .. tostring(key), value) end
+        end
+    end
+    attrs("Workspace", Workspace)
+    attrs("ReplicatedStorage", game:GetService("ReplicatedStorage"))
+    attrs("LocalPlayer", LocalPlayer)
+    local character = LocalPlayer.Character
+    if character then
+        attrs("Character", character)
+        local humanoid = character:FindFirstChildOfClass("Humanoid")
+        if humanoid then
+            for _, prop in ipairs(HUMANOID_PROPS) do
+                local value = safeGet(humanoid, prop)
+                if value ~= nil then put("Humanoid." .. prop, value) end
+            end
+        end
+        local root = character:FindFirstChild("HumanoidRootPart")
+        if root then put("Root.Position", root.Position) end
+        for _, child in ipairs(character:GetChildren()) do
+            if child:IsA("Tool") then put("Equipped:" .. child.Name, true) end
+        end
+    end
+    local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+    if backpack then
+        for _, tool in ipairs(backpack:GetChildren()) do put("Backpack:" .. tool.Name, tool.ClassName) end
+    end
+    local leaderstats = LocalPlayer:FindFirstChild("leaderstats")
+    if leaderstats then
+        for _, child in ipairs(leaderstats:GetChildren()) do put("leaderstats." .. child.Name, safeGet(child, "Value")) end
+    end
+    for _, child in ipairs(Workspace:GetChildren()) do
+        local entityId = child:GetAttribute("EntityId")
+        if entityId ~= nil then attrs("entity:" .. child.Name .. "#" .. tostring(entityId), child) end
+    end
+    return map
+end
+
+local function diffState(a, b)
+    local keys = {}
+    for key in pairs(a) do keys[key] = true end
+    for key in pairs(b) do keys[key] = true end
+    local ordered = {}
+    for key in pairs(keys) do ordered[#ordered + 1] = key end
+    table.sort(ordered)
+    local lines = {}
+    for _, key in ipairs(ordered) do
+        if a[key] == nil then
+            lines[#lines + 1] = "+ " .. key .. " = " .. b[key]
+        elseif b[key] == nil then
+            lines[#lines + 1] = "- " .. key .. " (was " .. a[key] .. ")"
+        elseif a[key] ~= b[key] then
+            lines[#lines + 1] = "~ " .. key .. ": " .. a[key] .. " -> " .. b[key]
+        end
+    end
+    return lines
+end
+
+local function snapState(which)
+    local ok, map = pcall(captureState)
+    if not ok then
+        logConsole("snapshot failed: " .. tostring(map))
+        return
+    end
+    if which == "A" then
+        stateA = map
+        logConsole("snapshot A saved (do your action, then SNAP B)")
+    else
+        if not stateA then
+            logConsole("take SNAP A first")
+            return
+        end
+        local lines = diffState(stateA, map)
+        stateDiffText = string.format("changes between snapshot A and B: %d\n%s", #lines, table.concat(lines, "\n"))
+        logConsole(string.format("diff A->B: %d changes", #lines))
+        for index = 1, math.min(#lines, 12) do
+            logConsole(limitText(lines[index], 90))
+        end
+    end
+end
+
+local function sectionStateDiff()
+    return stateDiffText or "no snapshots taken (press SNAP A, do an action in game, then SNAP B)"
+end
+
+-- ═════════════ SESSION TRAFFIC RECORDER ═════════════
+local recorder = { on = false, kinds = {}, log = {}, started = 0, total = 0, conns = {} }
+local pendingRec = {}
+
+local function recorderHandler(self, method, fromExecutor, ...)
+    if not recorder.on or fromExecutor then return end
+    local class = self.ClassName
+    if class == "RemoteEvent" or class == "RemoteFunction" or class == "UnreliableRemoteEvent" then
+        pendingRec[#pendingRec + 1] = { remote = self, method = method, args = table.pack(...), dir = "C>S", time = os.clock() }
+    end
+end
+
+local function installRecorderHook()
+    if env.YYD_HookInstalled then return true end
+    if not (hookmetamethod and getnamecallmethod and checkcaller) then return false end
+    local wrap = newcclosure or function(fn) return fn end
+    local ok = pcall(function()
+        local old
+        old = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+            local method = getnamecallmethod()
+            if method == "FireServer" or method == "InvokeServer" then
+                local handler = env.YYD_Namecall
+                if handler then
+                    pcall(handler, self, method, checkcaller(), ...)
+                    if setnamecallmethod then setnamecallmethod(method) end
+                end
+            end
+            return old(self, ...)
+        end))
+    end)
+    if ok then env.YYD_HookInstalled = true end
+    return ok
+end
+
+local function kindOf(args)
+    local first = args[1]
+    if type(first) == "table" and type(first.a) == "string" then return first.a end
+    if type(first) == "string" then return limitText(first, 30) end
+    return typeof(first)
+end
+
+local function argsFlat(args)
+    local parts = {}
+    for i = 1, args.n or 0 do
+        parts[i] = toCode(args[i])
+    end
+    return limitText(table.concat(parts, ", "), 800)
+end
+
+local function processRecorded(item)
+    local inst = item.remote
+    local okName, remoteName = pcall(function() return inst.Name end)
+    local key = item.dir .. " " .. (okName and remoteName or "?") .. ":" .. kindOf(item.args)
+    local kind = recorder.kinds[key]
+    if not kind then
+        kind = {
+            count = 0, first = item.time, last = item.time, dir = item.dir, method = item.method,
+            path = getPath(inst), example = argsFlat(item.args),
+        }
+        recorder.kinds[key] = kind
+    end
+    kind.count = kind.count + 1
+    kind.last = item.time
+    recorder.total = recorder.total + 1
+    if kind.count <= 5 and #recorder.log < 800 then
+        recorder.log[#recorder.log + 1] = string.format("%8.2fs  %s  %s", item.time - recorder.started, key, argsFlat(item.args))
+    end
+end
+
+local function flushRecorder()
+    local budget = 40
+    while budget > 0 and #pendingRec > 0 do
+        budget = budget - 1
+        pcall(processRecorded, table.remove(pendingRec, 1))
+    end
+    if #pendingRec > 2000 then table.clear(pendingRec) end
+end
+
+local function quickRemotes()
+    local list = {}
+    for _, name in ipairs({ "ReplicatedStorage", "ReplicatedFirst", "Players" }) do
+        local root = service(name)
+        if root then
+            local ok, descendants = pcall(root.GetDescendants, root)
+            if ok then
+                for _, inst in ipairs(descendants) do
+                    if inst.ClassName == "RemoteEvent" or inst.ClassName == "UnreliableRemoteEvent" then
+                        list[#list + 1] = inst
+                    end
+                end
+            end
+        end
+    end
+    return list
+end
+
+local function stopRecording()
+    recorder.on = false
+    env.YYD_Namecall = nil
+    for _, connection in ipairs(recorder.conns) do
+        pcall(function() connection:Disconnect() end)
+    end
+    table.clear(recorder.conns)
+end
+
+local function startRecording()
+    if recorder.on then return true end
+    if not installRecorderHook() then
+        logConsole("recording unavailable: hookmetamethod / getnamecallmethod / checkcaller missing")
+        return false
+    end
+    env.YYD_Namecall = recorderHandler
+    recorder.on = true
+    recorder.started = os.clock()
+    task.spawn(function()
+        for _, remote in ipairs(quickRemotes()) do
+            local ok, connection = pcall(function()
+                return remote.OnClientEvent:Connect(function(...)
+                    if recorder.on then
+                        pendingRec[#pendingRec + 1] = {
+                            remote = remote, method = "OnClientEvent", args = table.pack(...), dir = "S>C", time = os.clock(),
+                        }
+                    end
+                end)
+            end)
+            if ok and connection then recorder.conns[#recorder.conns + 1] = connection end
+        end
+        logConsole(string.format("recording: hooked %d incoming remotes", #recorder.conns))
+    end)
+    return true
+end
+
+local function sectionTraffic()
+    if recorder.total == 0 then
+        return "no traffic recorded (press REC in the GUI, play for a while, then dump)"
+    end
+    local list = {}
+    for key, kind in pairs(recorder.kinds) do list[#list + 1] = { key = key, kind = kind } end
+    table.sort(list, function(a, b) return a.kind.count > b.kind.count end)
+    local duration = math.max(os.clock() - recorder.started, 0.001)
+    local out = { string.format("Recorded %d packets in %.1fs, %d distinct kinds\n", recorder.total, duration, #list) }
+    for _, item in ipairs(list) do
+        local kind = item.kind
+        out[#out + 1] = string.format("%-6d %s  (%s)  first %.1fs last %.1fs", kind.count, item.key, kind.path,
+            kind.first - recorder.started, kind.last - recorder.started)
+        out[#out + 1] = "       example: " .. kind.example
+    end
+    out[#out + 1] = ""
+    out[#out + 1] = string.format("-- chronological samples (first 5 per kind, %d lines)", #recorder.log)
+    for _, line in ipairs(recorder.log) do out[#out + 1] = line end
+    return table.concat(out, "\n")
+end
+
+-- ═════════════ UPDATE DIFF (manifest between dumps) ═════════════
+local function manifestPath()
+    return string.format("%s/%s_manifest.txt", CONFIG.Folder, resolveGameName())
+end
+
+local function readManifest()
+    if not (readfile and isfile) then return nil end
+    local path = manifestPath()
+    local okExists, exists = pcall(isfile, path)
+    if not okExists or not exists then return nil end
+    local ok, content = pcall(readfile, path)
+    if not ok or type(content) ~= "string" then return nil end
+    local manifest = { scripts = {}, remotes = {}, version = nil, date = nil }
+    for line in string.gmatch(content, "[^\n]+") do
+        local parts = {}
+        for field in string.gmatch(line .. "\t", "(.-)\t") do parts[#parts + 1] = field end
+        if parts[1] == "V" then manifest.version = parts[2]
+        elseif parts[1] == "D" then manifest.date = parts[2]
+        elseif parts[1] == "S" and parts[3] then manifest.scripts[parts[3]] = parts[2]
+        elseif parts[1] == "R" and parts[2] then manifest.remotes[parts[2]] = true end
+    end
+    return manifest
+end
+
+local function writeManifest()
+    if not writefile or not census then return end
+    local lines = { "V\t" .. tostring(game.PlaceVersion), "D\t" .. os.date("%Y-%m-%d %H:%M:%S") }
+    for _, item in ipairs(census.scripts) do
+        lines[#lines + 1] = "S\t" .. tostring(item.hash or "nohash") .. "\t" .. item.path
+    end
+    for _, record in ipairs(census.remotes) do
+        lines[#lines + 1] = "R\t" .. record.full
+    end
+    if makefolder and isfolder then
+        pcall(function()
+            if not isfolder(CONFIG.Folder) then makefolder(CONFIG.Folder) end
+        end)
+    end
+    pcall(writefile, manifestPath(), table.concat(lines, "\n"))
+end
+
+local function sectionChanges()
+    local data = runCensus()
+    local old = readManifest()
+    if not old then
+        return "no previous dump found: this dump becomes the baseline (manifest saved next to the txt)"
+    end
+    local out = {
+        string.format("previous dump: %s | place version %s -> %s", tostring(old.date or "?"),
+            tostring(old.version or "?"), tostring(game.PlaceVersion)),
+        "",
+    }
+    local current = {}
+    for _, item in ipairs(data.scripts) do current[item.path] = tostring(item.hash or "nohash") end
+    local added, removed, changed = {}, {}, {}
+    for path, hash in pairs(current) do
+        if old.scripts[path] == nil then added[#added + 1] = path
+        elseif old.scripts[path] ~= hash then changed[#changed + 1] = path end
+    end
+    for path in pairs(old.scripts) do
+        if current[path] == nil then removed[#removed + 1] = path end
+    end
+    table.sort(added); table.sort(removed); table.sort(changed)
+    out[#out + 1] = string.format("scripts: +%d added, -%d removed, ~%d changed", #added, #removed, #changed)
+    for _, path in ipairs(added) do out[#out + 1] = "  + " .. path end
+    for _, path in ipairs(removed) do out[#out + 1] = "  - " .. path end
+    for _, path in ipairs(changed) do out[#out + 1] = "  ~ " .. path end
+
+    local currentRemotes = {}
+    for _, record in ipairs(data.remotes) do currentRemotes[record.full] = true end
+    local addedRemotes, removedRemotes = {}, {}
+    for full in pairs(currentRemotes) do if not old.remotes[full] then addedRemotes[#addedRemotes + 1] = full end end
+    for full in pairs(old.remotes) do if not currentRemotes[full] then removedRemotes[#removedRemotes + 1] = full end end
+    table.sort(addedRemotes); table.sort(removedRemotes)
+    out[#out + 1] = ""
+    out[#out + 1] = string.format("remotes: +%d added, -%d removed", #addedRemotes, #removedRemotes)
+    for _, full in ipairs(addedRemotes) do out[#out + 1] = "  + " .. full end
+    for _, full in ipairs(removedRemotes) do out[#out + 1] = "  - " .. full end
+    return table.concat(out, "\n")
+end
+
+-- ═════════════ WEB INFO (creator, stats, badges, passes, servers) ═════════════
+local function httpJson(url)
+    local body, status = httpRequest(url)
+    if not body then return nil, status end
+    local ok, decoded = pcall(function() return HttpService:JSONDecode(body) end)
+    if ok then return decoded end
+    return nil, "decode failed (status " .. tostring(status) .. ")"
+end
+
+-- exponential backoff wrapper for the Roblox web endpoints
+local function httpJsonBackoff(url, tries)
+    tries = tries or 3
+    local wait = 1.2
+    for attempt = 1, tries do
+        local data, err = httpJson(url)
+        if type(data) == "table" and not data.errors then
+            return data
+        end
+        if attempt < tries then
+            task.wait(wait)
+            wait = wait * 2
+        else
+            return nil, err or "rate limited"
+        end
+    end
+end
+
+local function printFields(out, obj, indent, depth)
+    if type(obj) ~= "table" then
+        out[#out + 1] = indent .. limitText(toCode(obj), 300)
+        return
+    end
+    local keys = {}
+    for key in pairs(obj) do keys[#keys + 1] = key end
+    table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+    for _, key in ipairs(keys) do
+        local value = obj[key]
+        if type(value) == "table" then
+            if depth >= 2 then
+                out[#out + 1] = string.format("%s%s: {...}", indent, tostring(key))
+            else
+                out[#out + 1] = string.format("%s%s:", indent, tostring(key))
+                printFields(out, value, indent .. "  ", depth + 1)
+            end
+        else
+            out[#out + 1] = string.format("%s%s: %s", indent, tostring(key),
+                limitText((tostring(value):gsub("%c", " ")), 400))
+        end
+    end
+end
+
+local function compactLine(obj, limit)
+    local parts = {}
+    local function walk(value, prefix, depth)
+        local keys = {}
+        for key in pairs(value) do keys[#keys + 1] = key end
+        table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+        for _, key in ipairs(keys) do
+            local item = value[key]
+            local name = prefix .. tostring(key)
+            if type(item) == "table" then
+                if depth < 2 then walk(item, name .. ".", depth + 1) end
+            else
+                parts[#parts + 1] = name .. "=" .. limitText((tostring(item):gsub("%c", " ")), 80)
+            end
+        end
+    end
+    walk(obj, "", 0)
+    return limitText(table.concat(parts, ", "), limit or 400)
+end
+
+local function sectionWeb(ctx)
+    if not CONFIG.UseHttp then return "HTTP disabled (CONFIG.UseHttp = false)" end
+    if not (request or http_request or (syn and syn.request) or (http and http.request)) then
+        return "executor has no request()/http_request()"
+    end
+    local out = {}
+    local universe = game.GameId
+    local steps, done = 9, 0
+    local creatorId, creatorType = game.CreatorId, tostring(game.CreatorType)
+    if type(dumpMeta.creator) == "table" then
+        creatorId = dumpMeta.creator.CreatorTargetId or creatorId
+        creatorType = tostring(dumpMeta.creator.CreatorType or creatorType)
+    end
+
+    local function step(title, url, formatter)
+        out[#out + 1] = "== " .. title
+        out[#out + 1] = "   " .. url
+        local data, err = httpJson(url)
+        if data then
+            local ok, problem = pcall(formatter, data)
+            if not ok then out[#out + 1] = "  format error: " .. tostring(problem) end
+        else
+            out[#out + 1] = "  unavailable (" .. tostring(err) .. ")"
+        end
+        out[#out + 1] = ""
+        done = done + 1
+        ctx.progress(done / steps)
+        task.wait(0.35)
+    end
+    local function listLines(data, cap)
+        local list = data.data or data
+        if type(list) ~= "table" then return end
+        for index, item in ipairs(list) do
+            if index > (cap or 60) then
+                out[#out + 1] = "  ... (capped)"
+                break
+            end
+            out[#out + 1] = "  " .. (type(item) == "table" and compactLine(item) or tostring(item))
+        end
+    end
+
+    step("UNIVERSE DETAILS", "https://games.roblox.com/v1/games?universeIds=" .. tostring(universe), function(data)
+        local game1 = data.data and data.data[1]
+        if not game1 then
+            out[#out + 1] = "  no data"
+            return
+        end
+        printFields(out, game1, "  ", 0)
+        if type(game1.creator) == "table" then
+            creatorId = game1.creator.id or creatorId
+            creatorType = tostring(game1.creator.type or creatorType)
+        end
+    end)
+    step("VOTES", "https://games.roblox.com/v1/games/votes?universeIds=" .. tostring(universe), function(data)
+        if data.data and data.data[1] then printFields(out, data.data[1], "  ", 0) end
+    end)
+    step("FAVORITES", "https://games.roblox.com/v1/games/" .. tostring(universe) .. "/favorites/count", function(data)
+        printFields(out, data, "  ", 0)
+    end)
+
+    if creatorType == "Group" then
+        step("CREATOR (GROUP)", "https://groups.roblox.com/v1/groups/" .. tostring(creatorId), function(data)
+            printFields(out, data, "  ", 0)
+        end)
+        step("CREATOR'S GAMES (GROUP)", "https://games.roblox.com/v2/groups/" .. tostring(creatorId) .. "/games?limit=25&sortOrder=Desc", function(data)
+            listLines(data, 25)
+        end)
+    else
+        step("CREATOR (USER)", "https://users.roblox.com/v1/users/" .. tostring(creatorId), function(data)
+            printFields(out, data, "  ", 0)
+        end)
+        step("CREATOR'S GAMES (USER)", "https://games.roblox.com/v2/users/" .. tostring(creatorId) .. "/games?limit=25&sortOrder=Desc", function(data)
+            listLines(data, 25)
+        end)
+    end
+    step("BADGES", "https://badges.roblox.com/v1/universes/" .. tostring(universe) .. "/badges?limit=100&sortOrder=Asc", function(data)
+        listLines(data, 100)
+    end)
+    step("GAME PASSES", "https://games.roblox.com/v1/games/" .. tostring(universe) .. "/game-passes?limit=100&sortOrder=Asc", function(data)
+        listLines(data, 100)
+    end)
+    step("PUBLIC SERVERS (sample)", "https://games.roblox.com/v1/games/" .. tostring(game.PlaceId) .. "/servers/Public?sortOrder=Desc&limit=10", function(data)
+        listLines(data, 10)
+    end)
+    step("SOCIAL LINKS", "https://games.roblox.com/v1/games/" .. tostring(universe) .. "/social-links/list", function(data)
+        listLines(data, 30)
+    end)
+    return table.concat(out, "\n")
+end
+
+-- ═════════════ SUBPLACES: is this the universe's main place, or one of several? ═════════════
+local function sectionSubplaces(ctx)
+    local out = {}
+    out[#out + 1] = string.format("Current Place ID   : %d", game.PlaceId)
+    out[#out + 1] = string.format("Universe (Game) ID : %d", game.GameId)
+    out[#out + 1] = ""
+
+    if not CONFIG.UseHttp or not (request or http_request or (syn and syn.request) or (http and http.request)) then
+        out[#out + 1] = "Can't check further: HTTP disabled or unavailable in this executor."
+        return table.concat(out, "\n")
+    end
+
+    local universeData, uerr = httpJsonBackoff("https://games.roblox.com/v1/games?universeIds=" .. tostring(game.GameId), 3)
+    local rootPlaceId = nil
+    if type(universeData) == "table" and type(universeData.data) == "table" and universeData.data[1] then
+        rootPlaceId = universeData.data[1].rootPlaceId
+    end
+    ctx.progress(0.4)
+
+    if not rootPlaceId then
+        out[#out + 1] = "Couldn't determine the universe's main place (" .. tostring(uerr) .. ")."
+    elseif rootPlaceId == game.PlaceId then
+        out[#out + 1] = "This IS the main place of its universe - there is no separate 'parent' place."
+    else
+        out[#out + 1] = string.format("This is a SUBPLACE. The universe's main place is Place ID %d.", rootPlaceId)
+        local info, ierr = httpJsonBackoff("https://games.roblox.com/v1/games/multiget-place-details?placeIds=" .. tostring(rootPlaceId), 2)
+        if type(info) == "table" and info[1] then
+            out[#out + 1] = "Main place name: " .. tostring(info[1].name)
+        else
+            out[#out + 1] = "(couldn't fetch the main place's name: " .. tostring(ierr) .. ")"
+        end
+    end
+    ctx.progress(0.7)
+
+    out[#out + 1] = ""
+    out[#out + 1] = "-- all places in this universe (if this list is reachable)"
+    local places, perr = httpJsonBackoff("https://develop.roblox.com/v1/universes/" .. tostring(game.GameId)
+        .. "/places?sortOrder=Asc&limit=100", 2)
+    if type(places) == "table" and type(places.data) == "table" then
+        for _, place in ipairs(places.data) do
+            local marker = (place.id == game.PlaceId) and "  <- current" or ""
+            out[#out + 1] = string.format("  [%s] %s%s", tostring(place.id), tostring(place.name), marker)
+        end
+        if #places.data == 0 then
+            out[#out + 1] = "  (list came back empty)"
+        end
+    else
+        out[#out + 1] = "  unavailable (" .. tostring(perr) .. ") - this endpoint is sometimes blocked for "
+            .. "executor HTTP requests even when other Roblox API calls work fine."
+    end
+    ctx.progress(1)
+    return table.concat(out, "\n")
+end
+
+-- ═════════════ WORLD GEOMETRY (maps, parts, npcs, billboards) ═════════════
+local function colorHex(color3)
+    return string.format("#%02X%02X%02X", math.floor(color3.R * 255 + 0.5),
+        math.floor(color3.G * 255 + 0.5), math.floor(color3.B * 255 + 0.5))
+end
+
+local function topGroup(inst)
+    local current = inst
+    while current.Parent and current.Parent ~= Workspace do
+        current = current.Parent
+    end
+    return current
+end
+
+local function sectionGeometry(ctx)
+    local out = {}
+    local ok, descendants = pcall(Workspace.GetDescendants, Workspace)
+    if not ok then return "could not read Workspace:GetDescendants()" end
+
+    -- top-level grouping = likely "maps"/structures
+    local groups = {}
+    local groupOrder = {}
+    local billboards, npcs, spawners = {}, {}, {}
+    local partCount, meshCount = 0, 0
+    local minBound, maxBound = nil, nil
+
+    for index, inst in ipairs(descendants) do
+        local class = inst.ClassName
+        if class == "BasePart" or inst:IsA("BasePart") then
+            partCount = partCount + 1
+            local size = safeGet(inst, "Size")
+            local position = safeGet(inst, "Position")
+            if size and #groupOrder < CONFIG.GeoGroupCap then
+                local top = topGroup(inst)
+                local key = top.Name
+                local group = groups[key]
+                if not group then
+                    group = { name = key, class = top.ClassName, count = 0, parts = {}, minX = math.huge, maxX = -math.huge,
+                        minY = math.huge, maxY = -math.huge, minZ = math.huge, maxZ = -math.huge }
+                    groups[key] = group
+                    groupOrder[#groupOrder + 1] = key
+                end
+                group.count = group.count + 1
+                if position then
+                    group.minX = math.min(group.minX, position.X); group.maxX = math.max(group.maxX, position.X)
+                    group.minY = math.min(group.minY, position.Y); group.maxY = math.max(group.maxY, position.Y)
+                    group.minZ = math.min(group.minZ, position.Z); group.maxZ = math.max(group.maxZ, position.Z)
+                    if not minBound then
+                        minBound, maxBound = position, position
+                    else
+                        minBound = Vector3.new(math.min(minBound.X, position.X), math.min(minBound.Y, position.Y), math.min(minBound.Z, position.Z))
+                        maxBound = Vector3.new(math.max(maxBound.X, position.X), math.max(maxBound.Y, position.Y), math.max(maxBound.Z, position.Z))
+                    end
+                end
+                if #group.parts < CONFIG.GeoPartsPerGroup then
+                    local material = safeGet(inst, "Material")
+                    local color = safeGet(inst, "Color")
+                    group.parts[#group.parts + 1] = string.format("%s [%s] size=%s pos=%s color=%s mat=%s anchored=%s%s",
+                        inst.Name, class, fmtValue(size), position and fmtValue(position) or "?",
+                        color and colorHex(color) or "?", tostring(material), tostring(safeGet(inst, "Anchored")),
+                        (safeGet(inst, "Transparency") or 0) > 0 and string.format(" transparency=%.2f", safeGet(inst, "Transparency")) or "")
+                end
+            end
+        elseif class == "MeshPart" then
+            meshCount = meshCount + 1
+        elseif class == "BillboardGui" and #billboards < 300 then
+            billboards[#billboards + 1] = {
+                path = slashPath(inst), adornee = inst.Adornee and slashPath(inst.Adornee) or "self",
+                size = tostring(safeGet(inst, "Size")), alwaysOnTop = safeGet(inst, "AlwaysOnTop"),
+            }
+        elseif class == "Humanoid" and #npcs < 300 then
+            local model = inst.Parent
+            if model and not Players:GetPlayerFromCharacter(model) then
+                local primary = model.PrimaryPart or model:FindFirstChild("HumanoidRootPart")
+                npcs[#npcs + 1] = {
+                    path = slashPath(model), health = safeGet(inst, "Health"), maxHealth = safeGet(inst, "MaxHealth"),
+                    position = primary and safeGet(primary, "Position") or nil,
+                    displayName = safeGet(inst, "DisplayName"), attrs = attrString(model, 20),
+                }
+            end
+        elseif (class == "SpawnLocation") and #spawners < 100 then
+            spawners[#spawners + 1] = { path = slashPath(inst), position = safeGet(inst, "Position"),
+                team = safeGet(inst, "TeamColor"), neutral = safeGet(inst, "Neutral") }
+        end
+        if index % 4000 == 0 then
+            ctx.progress(index / #descendants)
+            task.wait()
+        end
+    end
+
+    out[#out + 1] = string.format("Workspace descendants scanned: %d | BaseParts: %d | MeshParts: %d", #descendants, partCount, meshCount)
+    if minBound then
+        out[#out + 1] = string.format("World bounding box (by part position): min=%s max=%s size~=%s",
+            fmtValue(minBound), fmtValue(maxBound), fmtValue(maxBound - minBound))
+    end
+    out[#out + 1] = ""
+    out[#out + 1] = string.format("== STRUCTURES / MAP GROUPS (top-level Workspace children with parts) : %d", #groupOrder)
+    table.sort(groupOrder, function(a, b) return groups[a].count > groups[b].count end)
+    for _, key in ipairs(groupOrder) do
+        local group = groups[key]
+        local size = nil
+        if group.minX ~= math.huge then
+            size = Vector3.new(group.maxX - group.minX, group.maxY - group.minY, group.maxZ - group.minZ)
+        end
+        out[#out + 1] = string.format("[%s] class=%s  parts=%d  bbox size~=%s", group.name, group.class, group.count,
+            size and fmtValue(size) or "?")
+        for _, line in ipairs(group.parts) do
+            out[#out + 1] = "  " .. line
+        end
+        if group.count > #group.parts then
+            out[#out + 1] = string.format("  ... +%d more parts in this group not listed (cap %d)", group.count - #group.parts, CONFIG.GeoPartsPerGroup)
+        end
+        out[#out + 1] = ""
+    end
+
+    out[#out + 1] = string.format("== NPCs / NON-PLAYER HUMANOIDS IN WORKSPACE (%d)", #npcs)
+    for _, npc in ipairs(npcs) do
+        out[#out + 1] = string.format("  %s (%s)  hp=%s/%s  pos=%s%s", npc.path, tostring(npc.displayName),
+            tostring(npc.health), tostring(npc.maxHealth), npc.position and fmtValue(npc.position) or "?",
+            npc.attrs and ("  attrs{" .. npc.attrs .. "}") or "")
+    end
+    out[#out + 1] = ""
+    out[#out + 1] = string.format("== SPAWN LOCATIONS (%d)", #spawners)
+    for _, spawn in ipairs(spawners) do
+        out[#out + 1] = string.format("  %s  pos=%s  team=%s neutral=%s", spawn.path,
+            spawn.position and fmtValue(spawn.position) or "?", tostring(spawn.team), tostring(spawn.neutral))
+    end
+    out[#out + 1] = ""
+    out[#out + 1] = string.format("== WORLD-SPACE BILLBOARDS (%d)", #billboards)
+    for _, billboard in ipairs(billboards) do
+        out[#out + 1] = string.format("  %s  adornee=%s size=%s alwaysOnTop=%s", billboard.path, billboard.adornee,
+            billboard.size, tostring(billboard.alwaysOnTop))
+    end
+    return table.concat(out, "\n")
+end
+
+-- ═════════════ SERVER, PROFILES, ANIMATIONS, AUDIO, UI TEXT, ENTITIES ═════════════
+local function hasHttp()
+    return (request or http_request or (syn and syn.request) or (http and http.request)) ~= nil
+end
+
+local function httpJsonRetry(url)
+    return httpJsonBackoff(url, 3)
+end
+
+local function formatDuration(seconds)
+    seconds = math.floor(seconds)
+    return string.format("%dd %02dh %02dm %02ds", math.floor(seconds / 86400),
+        math.floor(seconds % 86400 / 3600), math.floor(seconds % 3600 / 60), seconds % 60)
+end
+
+local function ageDays(iso)
+    local y, m, d = string.match(tostring(iso), "^(%d+)-(%d+)-(%d+)")
+    if not y then return nil end
+    local ok, stamp = pcall(os.time, { year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12 })
+    if not ok or not stamp then return nil end
+    return math.floor((os.time() - stamp) / 86400)
+end
+
+local function sectionServer(ctx)
+    local out = {}
+    local function add(label, getter)
+        local ok, value = pcall(getter)
+        out[#out + 1] = string.format("%-28s: %s", label, ok and tostring(value) or "unavailable")
+    end
+
+    out[#out + 1] = "-- identity"
+    add("Job ID", function() return game.JobId end)
+    add("Place ID / version", function() return tostring(game.PlaceId) .. " / v" .. tostring(game.PlaceVersion) end)
+    add("Server type", function()
+        if game.PrivateServerId ~= "" then
+            if game.PrivateServerOwnerId ~= 0 then
+                return "VIP / private (owner id " .. tostring(game.PrivateServerOwnerId) .. ")"
+            end
+            return "reserved server"
+        end
+        return "public"
+    end)
+
+    out[#out + 1] = ""
+    out[#out + 1] = "-- size"
+    add("Players now", function() return #Players:GetPlayers() end)
+    add("Max players", function() return Players.MaxPlayers end)
+    add("Preferred players", function() return Players.PreferredPlayers end)
+    add("Fill", function()
+        return string.format("%.0f%%", #Players:GetPlayers() / math.max(Players.MaxPlayers, 1) * 100)
+    end)
+
+    out[#out + 1] = ""
+    out[#out + 1] = "-- uptime and clock"
+    add("Server age", function() return formatDuration(Workspace.DistributedGameTime) end)
+    add("Estimated server start (UTC)", function()
+        return os.date("!%Y-%m-%d %H:%M:%S", os.time() - math.floor(Workspace.DistributedGameTime))
+    end)
+    add("Your clock vs server (s)", function() return string.format("%.2f", Workspace:GetServerTimeNow() - os.time()) end)
+
+    out[#out + 1] = ""
+    out[#out + 1] = "-- latency"
+    local samples = {}
+    for i = 1, CONFIG.PingSamples do
+        local ok, value = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+        if ok and type(value) == "number" then samples[#samples + 1] = value end
+        ctx.progress(i / CONFIG.PingSamples * 0.5)
+        task.wait(0.25)
+    end
+    if #samples > 0 then
+        local minimum, maximum, sum = math.huge, 0, 0
+        for _, value in ipairs(samples) do
+            minimum = math.min(minimum, value)
+            maximum = math.max(maximum, value)
+            sum = sum + value
+        end
+        local average = sum / #samples
+        local variance = 0
+        for _, value in ipairs(samples) do variance = variance + (value - average) ^ 2 end
+        local jitter = math.sqrt(variance / #samples)
+        out[#out + 1] = string.format("Ping ms (%d samples)       : min %.0f | avg %.0f | max %.0f | jitter %.1f",
+            #samples, minimum, average, maximum, jitter)
+        out[#out + 1] = string.format("Estimated server distance  : at most ~%.0f km (ping x 100 km/ms), typically ~%.0f km (ping x 50)",
+            average * 100, average * 50)
+    else
+        out[#out + 1] = "ping unavailable (Stats.Network.ServerStatsItem missing)"
+    end
+    local okItems, items = pcall(function() return Stats.Network.ServerStatsItem:GetChildren() end)
+    if okItems and type(items) == "table" then
+        for _, item in ipairs(items) do
+            local okValue, text = pcall(function() return item:GetValueString() end)
+            out[#out + 1] = string.format("  %-26s %s", item.Name, okValue and tostring(text) or "?")
+        end
+    end
+
+    out[#out + 1] = ""
+    out[#out + 1] = "-- region hints (Roblox does not expose the real server region to clients)"
+    add("Your Roblox locale", function() return LocalizationService.RobloxLocaleId end)
+    add("Your system locale", function() return LocalizationService.SystemLocaleId end)
+    add("Your country/region", function() return LocalizationService:GetCountryRegionForPlayerAsync(LocalPlayer) end)
+    local locales = {}
+    for _, player in ipairs(Players:GetPlayers()) do
+        local okLocale, locale = pcall(function() return player.LocaleId end)
+        local key = okLocale and tostring(locale) or "?"
+        locales[key] = (locales[key] or 0) + 1
+    end
+    local localeList = {}
+    for locale, count in pairs(locales) do localeList[#localeList + 1] = { locale = locale, count = count } end
+    table.sort(localeList, function(a, b) return a.count > b.count end)
+    local localeText = {}
+    for _, item in ipairs(localeList) do localeText[#localeText + 1] = item.locale .. " x" .. item.count end
+    out[#out + 1] = "Player locales in server  : " .. (#localeText > 0 and table.concat(localeText, ", ") or "?")
+    out[#out + 1] = "Tip: low ping + matching player locales usually means a datacenter close to those players."
+
+    if CONFIG.UseHttp and hasHttp() then
+        out[#out + 1] = ""
+        out[#out + 1] = "-- public server sample (games.roblox.com)"
+        local data, err = httpJsonRetry("https://games.roblox.com/v1/games/" .. tostring(game.PlaceId)
+            .. "/servers/Public?sortOrder=Desc&limit=100")
+        if type(data) == "table" and type(data.data) == "table" and #data.data > 0 then
+            local servers = data.data
+            local totalPlaying, fpsSum, pingSum, pingCount, fillSum = 0, 0, 0, 0, 0
+            local biggest, smallest, mine = servers[1], servers[1], nil
+            local buckets = { empty = 0, low = 0, mid = 0, high = 0 }
+            for _, server in ipairs(servers) do
+                local playing = tonumber(server.playing) or 0
+                local maxPlayers = tonumber(server.maxPlayers) or 1
+                totalPlaying = totalPlaying + playing
+                fillSum = fillSum + playing / math.max(maxPlayers, 1)
+                fpsSum = fpsSum + (tonumber(server.fps) or 0)
+                if tonumber(server.ping) then
+                    pingSum = pingSum + server.ping
+                    pingCount = pingCount + 1
+                end
+                if playing > (tonumber(biggest.playing) or 0) then biggest = server end
+                if playing < (tonumber(smallest.playing) or 0) then smallest = server end
+                if server.id == game.JobId then mine = server end
+                local fill = playing / math.max(maxPlayers, 1)
+                if fill < 0.1 then buckets.empty = buckets.empty + 1
+                elseif fill < 0.5 then buckets.low = buckets.low + 1
+                elseif fill < 0.9 then buckets.mid = buckets.mid + 1
+                else buckets.high = buckets.high + 1 end
+            end
+            out[#out + 1] = string.format("Servers in sample         : %d", #servers)
+            out[#out + 1] = string.format("Players in sample         : %d (avg %.1f per server)", totalPlaying, totalPlaying / #servers)
+            out[#out + 1] = string.format("Average fill              : %.0f%%", fillSum / #servers * 100)
+            out[#out + 1] = string.format("Fill buckets              : <10%% x%d | 10-50%% x%d | 50-90%% x%d | 90%%+ x%d",
+                buckets.empty, buckets.low, buckets.mid, buckets.high)
+            out[#out + 1] = string.format("Biggest server            : %s/%s players", tostring(biggest.playing), tostring(biggest.maxPlayers))
+            out[#out + 1] = string.format("Smallest server           : %s/%s players", tostring(smallest.playing), tostring(smallest.maxPlayers))
+            out[#out + 1] = string.format("Average server fps        : %.1f", fpsSum / #servers)
+            if pingCount > 0 then
+                out[#out + 1] = string.format("Average listed ping       : %.0f ms", pingSum / pingCount)
+            end
+            if mine then
+                out[#out + 1] = "Your server in the list    : " .. compactLine(mine, 300)
+            else
+                out[#out + 1] = "Your server in the list    : not in this sample"
+            end
+        else
+            out[#out + 1] = "unavailable (" .. tostring(err) .. ")"
+        end
+        local universe, uerr = httpJsonRetry("https://games.roblox.com/v1/games?universeIds=" .. tostring(game.GameId))
+        local info = type(universe) == "table" and type(universe.data) == "table" and universe.data[1] or nil
+        if info then
+            out[#out + 1] = ""
+            out[#out + 1] = "-- game-wide numbers"
+            out[#out + 1] = string.format("Players playing (all servers): %s", tostring(info.playing))
+            out[#out + 1] = string.format("Total visits               : %s", tostring(info.visits))
+            out[#out + 1] = string.format("Max players per server     : %s", tostring(info.maxPlayers))
+            out[#out + 1] = string.format("Favorites                  : %s", tostring(info.favoritedCount))
+            if tonumber(info.playing) and tonumber(info.maxPlayers) and tonumber(info.maxPlayers) > 0 then
+                out[#out + 1] = string.format("Estimated active servers   : ~%d", math.ceil(info.playing / info.maxPlayers))
+            end
+        end
+    end
+    return table.concat(out, "\n")
+end
+
+local function sectionProfiles(ctx)
+    if not CONFIG.PlayerWebInfo then return "disabled (CONFIG.PlayerWebInfo = false)" end
+    if not hasHttp() then return "executor has no request()/http_request()" end
+    local list = Players:GetPlayers()
+    table.sort(list, function(a, b) return a.Name < b.Name end)
+    local out = { string.format("Players: %d (profiles fetched for up to %d)\n", #list, CONFIG.PlayerWebCap) }
+    for index, player in ipairs(list) do
+        if index > CONFIG.PlayerWebCap then
+            out[#out + 1] = "... capped (raise CONFIG.PlayerWebCap)"
+            break
+        end
+        local id = player.UserId
+        out[#out + 1] = string.format("[%d] %s (%s)  id=%d", index, player.Name, player.DisplayName, id)
+        local user = httpJsonRetry("https://users.roblox.com/v1/users/" .. tostring(id))
+        if type(user) == "table" and not user.errors then
+            local days = ageDays(user.created)
+            out[#out + 1] = string.format("    created=%s (%s days) banned=%s verified=%s",
+                tostring(user.created), days and tostring(days) or "?", tostring(user.isBanned), tostring(user.hasVerifiedBadge))
+            local description = (tostring(user.description or ""):gsub("%c", " "))
+            if description ~= "" then out[#out + 1] = "    bio: " .. limitText(description, 160) end
+        else
+            out[#out + 1] = "    profile unavailable"
+        end
+        task.wait(0.25)
+        local counts = {}
+        for _, kind in ipairs({ "friends", "followers", "followings" }) do
+            local data = httpJsonRetry("https://friends.roblox.com/v1/users/" .. tostring(id) .. "/" .. kind .. "/count")
+            counts[#counts + 1] = kind .. "=" .. ((type(data) == "table" and data.count ~= nil) and tostring(data.count) or "?")
+            task.wait(0.2)
+        end
+        out[#out + 1] = "    " .. table.concat(counts, " ")
+        ctx.progress(index / math.min(#list, CONFIG.PlayerWebCap))
+    end
+    return table.concat(out, "\n")
+end
+
+local function sectionAnimations()
+    local data = runCensus()
+    local out = {}
+    local function dumpTracks(label, humanoid)
+        local animator = humanoid:FindFirstChildOfClass("Animator")
+        local ok, tracks = pcall(function()
+            if animator then return animator:GetPlayingAnimationTracks() end
+            return humanoid:GetPlayingAnimationTracks()
+        end)
+        if not ok or type(tracks) ~= "table" then return end
+        out[#out + 1] = string.format("%s: %d playing", label, #tracks)
+        for _, track in ipairs(tracks) do
+            local animation = safeGet(track, "Animation")
+            local id = animation and safeGet(animation, "AnimationId") or "?"
+            out[#out + 1] = string.format("  %-24s %s  priority=%s length=%.2f speed=%.2f looped=%s",
+                tostring(safeGet(track, "Name")), tostring(id), tostring(safeGet(track, "Priority")),
+                tonumber(safeGet(track, "Length")) or 0, tonumber(safeGet(track, "Speed")) or 0,
+                tostring(safeGet(track, "Looped")))
+        end
+    end
+    out[#out + 1] = "== TRACKS PLAYING RIGHT NOW"
+    for _, player in ipairs(Players:GetPlayers()) do
+        local character = player.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if humanoid then dumpTracks("player " .. player.Name, humanoid) end
+    end
+    for _, item in ipairs(data.humanoids) do
+        if item.humanoid then dumpTracks("npc " .. item.path, item.humanoid) end
+    end
+    out[#out + 1] = ""
+    local list = {}
+    for _, id in ipairs(data.assetOrder) do
+        local entry = data.assets[id]
+        if entry.class == "Animation" then list[#list + 1] = { id = id, entry = entry } end
+    end
+    out[#out + 1] = string.format("== ANIMATION ASSETS IN THE GAME (%d)", #list)
+    for _, item in ipairs(list) do
+        out[#out + 1] = string.format("  %s  x%d  %s", item.id, item.entry.count, item.entry.example)
+    end
+    return table.concat(out, "\n")
+end
+
+local function sectionAudio()
+    local data = runCensus()
+    local out = {}
+    out[#out + 1] = string.format("Sound instances in the game: %d", data.classes.Sound or 0)
+    out[#out + 1] = string.format("SoundGroups: %d", data.classes.SoundGroup or 0)
+    out[#out + 1] = ""
+    out[#out + 1] = string.format("== PLAYING RIGHT NOW (%d)", #data.playing)
+    for _, item in ipairs(data.playing) do
+        out[#out + 1] = string.format("  %s  %s  volume=%s looped=%s at %.1f/%.1fs", item.path, tostring(item.id),
+            tostring(item.volume), tostring(item.looped), tonumber(item.position) or 0, tonumber(item.length) or 0)
+    end
+    return table.concat(out, "\n")
+end
+
+local function sectionUiText()
+    local data = runCensus()
+    local list = data.texts
+    table.sort(list, function(a, b) return a.path < b.path end)
+    local out = { string.format("Non-empty text elements in PlayerGui/StarterGui: %d (cap 1500)\n", #list) }
+    for _, item in ipairs(list) do
+        local text = (item.text:gsub("%c", " "))
+        out[#out + 1] = string.format("  %s  \"%s\"%s", item.path, limitText(text, 160), item.visible == false and "  [hidden]" or "")
+    end
+    return table.concat(out, "\n")
+end
+
+local function sectionEntities()
+    local data = runCensus()
+    local out = {}
+    local modes, gamemodes = {}, {}
+    for _, entity in ipairs(data.entities) do
+        local mode, gamemode = tostring(entity.mode), tostring(entity.gamemode)
+        modes[mode] = (modes[mode] or 0) + 1
+        gamemodes[gamemode] = (gamemodes[gamemode] or 0) + 1
+    end
+    local function summarize(map)
+        local parts = {}
+        for _, key in ipairs(sortedKeys(map)) do parts[#parts + 1] = key .. " x" .. map[key] end
+        return table.concat(parts, ", ")
+    end
+    out[#out + 1] = string.format("Entities (models with an EntityId attribute): %d", #data.entities)
+    out[#out + 1] = "Modes     : " .. summarize(modes)
+    out[#out + 1] = "Gamemodes : " .. summarize(gamemodes)
+    out[#out + 1] = ""
+    for _, entity in ipairs(data.entities) do
+        out[#out + 1] = string.format("  #%s %s  alive=%s mode=%s gamemode=%s  pos=%s",
+            tostring(entity.id), entity.path, tostring(entity.alive), tostring(entity.mode),
+            tostring(entity.gamemode), entity.position and fmtValue(entity.position) or "?")
+        if entity.attrs ~= "" then out[#out + 1] = "      " .. entity.attrs end
+    end
+    return table.concat(out, "\n")
+end
+
+-- ═════════════ ALL PROPERTIES (via Roblox API dump) ═════════════
+local apiDumpCache = nil
+
+local function loadApiDump()
+    if apiDumpCache ~= nil then return apiDumpCache end
+    if not CONFIG.UseApiDump or not hasHttp() then apiDumpCache = false; return false end
+    local body = httpRequest("https://raw.githubusercontent.com/MaximumADHD/Roblox-Client-Tracker/roblox/API-Dump.json")
+    if not body then apiDumpCache = false; return false end
+    local okDecode, dump = pcall(function() return HttpService:JSONDecode(body) end)
+    if not okDecode or type(dump) ~= "table" or type(dump.Classes) ~= "table" then apiDumpCache = false; return false end
+    local byClass = {}
+    for _, classEntry in ipairs(dump.Classes) do
+        local props = {}
+        for _, member in ipairs(classEntry.Members or {}) do
+            if member.MemberType == "Property" then
+                local security = member.Security
+                local readSecurity = type(security) == "table" and security.Read or security
+                local tags = member.Tags or {}
+                local hidden, deprecated, writeOnly = false, false, false
+                for _, tag in ipairs(tags) do
+                    if tag == "Hidden" or tag == "NotScriptable" then hidden = true end
+                    if tag == "Deprecated" then deprecated = true end
+                    if tag == "WriteOnly" then writeOnly = true end
+                end
+                if not hidden and not writeOnly and readSecurity == "None" then
+                    props[#props + 1] = member.Name
+                end
+            end
+        end
+        byClass[classEntry.Name] = { props = props, super = classEntry.Superclass }
+    end
+    apiDumpCache = byClass
+    return byClass
+end
+
+-- all inherited properties for a class, following Superclass chain
+local function propsForClass(byClass, className, out, seen)
+    out = out or {}
+    seen = seen or {}
+    local info = byClass[className]
+    if not info or seen[className] then return out end
+    seen[className] = true
+    for _, name in ipairs(info.props) do out[#out + 1] = name end
+    if info.super and info.super ~= "<<<ROOT>>>" then
+        propsForClass(byClass, info.super, out, seen)
+    end
+    return out
+end
+
+local function sectionAllProps(ctx)
+    local byClass = loadApiDump()
+    if not byClass then
+        return "unavailable: enable CONFIG.UseApiDump and ensure the executor has request()/http_request()"
+    end
+    local data = runCensus()
+    local classes = sortedKeys(data.classes)
+    local out = { string.format("Properties listed via the official Roblox API dump, for every class seen in this game (%d classes, cap %d per class).\n", #classes, CONFIG.ApiDumpPropCap) }
+    local budget = CONFIG.ApiDumpTotalLines
+    for index, className in ipairs(classes) do
+        if budget <= 0 then
+            out[#out + 1] = "... stopped: total line budget reached"
+            break
+        end
+        local propNames = propsForClass(byClass, className)
+        if #propNames > 0 then
+            -- find one example instance of this class to read values from
+            local example = nil
+            for _, rootName in ipairs(CONFIG.TreeRoots) do
+                local root = service(rootName)
+                if root then
+                    local ok, descendants = pcall(root.GetDescendants, root)
+                    if ok then
+                        for _, inst in ipairs(descendants) do
+                            if inst.ClassName == className then example = inst; break end
+                        end
+                    end
+                end
+                if example then break end
+            end
+            if not example then
+                local ok, descendants = pcall(Workspace.GetDescendants, Workspace)
+                if ok then
+                    for _, inst in ipairs(descendants) do
+                        if inst.ClassName == className then example = inst; break end
+                    end
+                end
+            end
+            out[#out + 1] = string.format("== %s  (%d properties known, example: %s)", className, #propNames,
+                example and slashPath(example) or "none found")
+            if example then
+                local shown = 0
+                table.sort(propNames)
+                for _, propName in ipairs(propNames) do
+                    if shown >= CONFIG.ApiDumpPropCap or budget <= 0 then
+                        out[#out + 1] = "  ... capped"
+                        break
+                    end
+                    local ok, value = pcall(function() return example[propName] end)
+                    if ok then
+                        out[#out + 1] = string.format("  %-28s = %s", propName, limitText(fmtValue(value), 100))
+                        shown = shown + 1
+                        budget = budget - 1
+                    end
+                end
+            end
+            out[#out + 1] = ""
+        end
+        if index % 10 == 0 then
+            ctx.progress(index / #classes)
+            task.wait()
+        end
+    end
+    return table.concat(out, "\n")
+end
+
+-- ═════════════ CONSTRAINTS AND RIG JOINTS ═════════════
+local CONSTRAINT_CLASSES = {
+    Motor6D = true, Weld = true, WeldConstraint = true, HingeConstraint = true, RopeConstraint = true,
+    SpringConstraint = true, BallSocketConstraint = true, PrismaticConstraint = true, RodConstraint = true,
+    CylindricalConstraint = true, UniversalConstraint = true, AlignPosition = true, AlignOrientation = true,
+    VectorForce = true, Torque = true, LinearVelocity = true, AngularVelocity = true,
+}
+
+local function sectionConstraints(ctx)
+    local out = {}
+    local counts = {}
+    local shown = 0
+    local function scan(root, label)
+        local ok, descendants = pcall(root.GetDescendants, root)
+        if not ok then return end
+        for index, inst in ipairs(descendants) do
+            if CONSTRAINT_CLASSES[inst.ClassName] then
+                counts[inst.ClassName] = (counts[inst.ClassName] or 0) + 1
+                if shown < CONFIG.ConstraintCap then
+                    shown = shown + 1
+                    local part0 = safeGet(inst, "Part0") or safeGet(inst, "Attachment0")
+                    local part1 = safeGet(inst, "Part1") or safeGet(inst, "Attachment1")
+                    out[#out + 1] = string.format("  [%s] %s  %s <-> %s", inst.ClassName, slashPath(inst),
+                        part0 and fullName(part0) or "?", part1 and fullName(part1) or "?")
+                end
+            end
+            if index % 4000 == 0 then task.wait() end
+        end
+    end
+    scan(Workspace, "Workspace")
+    for _, name in ipairs(CONFIG.TreeRoots) do
+        local root = service(name)
+        if root then scan(root, name) end
+        ctx.progress(0.5)
+    end
+    local summary = {}
+    for _, key in ipairs(sortedKeys(counts)) do summary[#summary + 1] = key .. " x" .. counts[key] end
+    table.insert(out, 1, "Counts: " .. table.concat(summary, ", ") .. string.format("\n(showing up to %d, cap in CONFIG.ConstraintCap)\n", CONFIG.ConstraintCap))
+    return table.concat(out, "\n")
+end
+
+-- ═════════════ ATTRIBUTE REVERSE INDEX ═════════════
+-- (attrIndex / recordAttr are defined earlier, right before attrString, so the hook inside it can see them)
+local function sectionAttrIndex()
+    local names = sortedKeys(attrIndex)
+    local out = { string.format("Distinct attribute names seen: %d\n", #names) }
+    for _, name in ipairs(names) do
+        local entry = attrIndex[name]
+        out[#out + 1] = string.format("[%s]  used on %d instances", name, entry.count)
+        out[#out + 1] = "  values: " .. table.concat(entry.examples, " | ")
+        out[#out + 1] = ""
+    end
+    return table.concat(out, "\n")
+end
+
+-- ═════════════ LIGHTING / POST-EFFECTS, EXTRA SERVICES ═════════════
+local POSTFX_PROPS = {
+    BloomEffect = { "Intensity", "Size", "Threshold" },
+    BlurEffect = { "Size" },
+    ColorCorrectionEffect = { "Brightness", "Contrast", "Saturation", "TintColor" },
+    DepthOfFieldEffect = { "FarIntensity", "FocusDistance", "InFocusRadius", "NearIntensity" },
+    SunRaysEffect = { "Intensity", "Spread" },
+    Atmosphere = { "Density", "Offset", "Color", "Decay", "Glare", "Haze" },
+    Clouds = { "Color", "Cover", "Density" },
+    Sky = { "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp", "StarCount", "CelestialBodiesShown" },
+}
+
+local function sectionLightingFx()
+    local out = { "-- Lighting post-processing children" }
+    local lighting = service("Lighting")
+    if lighting then
+        local ok, children = pcall(lighting.GetChildren, lighting)
+        if ok then
+            for _, child in ipairs(children) do
+                out[#out + 1] = string.format("[%s] %s", child.ClassName, child.Name)
+                local props = POSTFX_PROPS[child.ClassName]
+                if props then
+                    for _, prop in ipairs(props) do
+                        local value = safeGet(child, prop)
+                        if value ~= nil then out[#out + 1] = string.format("  %-20s = %s", prop, limitText(fmtValue(value), 100)) end
+                    end
+                end
+            end
+        end
+    end
+    out[#out + 1] = ""
+    out[#out + 1] = "-- extra service checks"
+    for _, name in ipairs({ "AvatarSettings", "MaterialService", "CorePackages", "NetworkClient", "ControllerService" }) do
+        local svc = service(name)
+        if svc then
+            out[#out + 1] = string.format("[%s] present", name)
+            local okChildren, children = pcall(svc.GetChildren, svc)
+            if okChildren then
+                for _, child in ipairs(children) do
+                    out[#out + 1] = string.format("  %s [%s]", child.Name, child.ClassName)
+                end
+            end
+        else
+            out[#out + 1] = string.format("[%s] not available on this client/Roblox build", name)
+        end
+    end
+    return table.concat(out, "\n")
+end
+
+-- ═════════════ NETCALLS: per-action packet shape grouping ═════════════
+local function sectionNetcallsGrouped(ctx)
+    if not sources then return "needs decompiled sources: enable the SCRIPTS section" end
+    local byAction = {}
+    for index, entry in ipairs(sources) do
+        local lines = splitLines(entry.source)
+        for lineIndex, line in ipairs(lines) do
+            local actionName = line:match('%["a"%]%s*=%s*"([^"]+)"') or line:match('[%s{,]a%s*=%s*"([^"]+)"')
+                or line:match('[%.:]%s*[Ff]ire%w*%(%s*"([^"]+)"') or line:match('[%.:]%s*[Ss]end%w*%(%s*"([^"]+)"')
+                or line:match('[%.:]%s*[Ii]nvoke%w*%(%s*"([^"]+)"')
+            if actionName then
+                local block = captureBlock(lines, lineIndex)
+                local list = byAction[actionName]
+                if not list then list = {}; byAction[actionName] = list end
+                local duplicate = false
+                for _, existing in ipairs(list) do
+                    if existing.block == block then duplicate = true; break end
+                end
+                if not duplicate and #list < CONFIG.NetcallShapesPerAction then
+                    list[#list + 1] = { block = block, where = entry.path .. ":" .. lineIndex }
+                end
+            end
+        end
+        if index % 10 == 0 then ctx.progress(index / #sources); task.wait() end
+    end
+    local out = {}
+    for _, action in ipairs(sortedKeys(byAction)) do
+        local list = byAction[action]
+        out[#out + 1] = string.format("== %s  (%d distinct shapes seen)", action, #list)
+        for _, item in ipairs(list) do
+            out[#out + 1] = string.format("  %s\n      %s", item.where, limitText(item.block, 400))
+        end
+        out[#out + 1] = ""
+    end
+    table.insert(out, 1, string.format("Actions with multiple packet shapes grouped (cap %d shapes/action)\n", CONFIG.NetcallShapesPerAction))
+    return table.concat(out, "\n")
+end
+
+-- ═════════════ MODULE NUMBER DIFF (for CHANGES) ═════════════
+local function numbersPath()
+    return string.format("%s/%s_numbers.txt", CONFIG.Folder, resolveGameName())
+end
+
+local function collectModuleNumbers()
+    if not getloadedmodules then return {} end
+    local numbers = {}
+    local data = runCensus()
+    local function walk(prefix, value, depth, seen)
+        if depth > 3 or type(value) ~= "table" or seen[value] then return end
+        seen[value] = true
+        for key, item in pairs(value) do
+            local path = prefix .. "." .. tostring(key)
+            if type(item) == "number" then
+                numbers[path] = item
+            elseif type(item) == "table" then
+                walk(path, item, depth + 1, seen)
+            end
+        end
+    end
+    for _, module in ipairs(data.loaded) do
+        local path = slashPath(module)
+        local first = string.match(path, "^[^/]+")
+        if first ~= "CoreGui" and first ~= "CorePackages" then
+            local ok, result = pcall(require, module)
+            if ok and type(result) == "table" then
+                walk(path, result, 0, {})
+            end
+        end
+    end
+    return numbers
+end
+
+local function readNumbers()
+    if not (readfile and isfile) then return nil end
+    local path = numbersPath()
+    local okExists, exists = pcall(isfile, path)
+    if not okExists or not exists then return nil end
+    local ok, content = pcall(readfile, path)
+    if not ok then return nil end
+    local numbers = {}
+    for line in string.gmatch(content, "[^\n]+") do
+        local key, value = line:match("^(.-)\t(.+)$")
+        if key then numbers[key] = tonumber(value) end
+    end
+    return numbers
+end
+
+local function writeNumbers(numbers)
+    if not writefile then return end
+    local lines = {}
+    for key, value in pairs(numbers) do lines[#lines + 1] = key .. "\t" .. tostring(value) end
+    pcall(writefile, numbersPath(), table.concat(lines, "\n"))
+end
+
+local function sectionNumberChanges()
+    local current = collectModuleNumbers()
+    local old = readNumbers()
+    writeNumbers(current)
+    if not old then return "no previous number snapshot: this dump becomes the baseline" end
+    local changed, added, removed = {}, {}, {}
+    for key, value in pairs(current) do
+        if old[key] == nil then added[#added + 1] = key
+        elseif old[key] ~= value then changed[#changed + 1] = key end
+    end
+    for key in pairs(old) do
+        if current[key] == nil then removed[#removed + 1] = key end
+    end
+    table.sort(changed); table.sort(added); table.sort(removed)
+    local out = { string.format("Numeric values from module exports: %d changed, %d added, %d removed\n", #changed, #added, #removed) }
+    for _, key in ipairs(changed) do out[#out + 1] = string.format("  ~ %s : %s -> %s", key, tostring(old[key]), tostring(current[key])) end
+    for _, key in ipairs(added) do out[#out + 1] = string.format("  + %s : %s", key, tostring(current[key])) end
+    for _, key in ipairs(removed) do out[#out + 1] = string.format("  - %s : was %s", key, tostring(old[key])) end
+    return table.concat(out, "\n")
+end
+
+
+-- ═════════════ STREAMING (v8): force more of a StreamingEnabled world to load before scanning ═════════════
+local streamingReport = { enabled = false, forced = false, before = 0, after = 0, originalMin = nil, originalTarget = nil }
+
+local function prepareStreaming()
+    local enabled = false
+    pcall(function() enabled = Workspace.StreamingEnabled end)
+    streamingReport.enabled = enabled
+    if not enabled or not CONFIG.ForceStream then return end
+
+    local okBefore, beforeDescendants = pcall(Workspace.GetDescendants, Workspace)
+    streamingReport.before = okBefore and #beforeDescendants or 0
+
+    pcall(function() streamingReport.originalMin = Workspace.StreamingMinRadius end)
+    pcall(function() streamingReport.originalTarget = Workspace.StreamingTargetRadius end)
+
+    local character = LocalPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    local position = root and root.Position or (Workspace.CurrentCamera and Workspace.CurrentCamera.CFrame.Position)
+
+    local hasStreamRequest = false
+    pcall(function() hasStreamRequest = Workspace.RequestStreamAroundAsync ~= nil end)
+    if position and hasStreamRequest then
+        logConsole("streaming: requesting a large area around you...", "section")
+        local ok = pcall(function()
+            Workspace:RequestStreamAroundAsync(position, CONFIG.StreamRadius)
+        end)
+        if not ok then
+            logConsole("streaming: RequestStreamAroundAsync call failed, continuing with radius override only", "warn")
+        end
+    elseif position then
+        logConsole("streaming: RequestStreamAroundAsync not available on this client, using radius override only", "warn")
+    end
+
+    pcall(function() Workspace.StreamingMinRadius = CONFIG.StreamRadius end)
+    pcall(function() Workspace.StreamingTargetRadius = CONFIG.StreamRadius end)
+    streamingReport.forced = true
+
+    logConsole(string.format("streaming: waiting %ds for content to arrive...", CONFIG.StreamWaitSeconds), "section")
+    task.wait(CONFIG.StreamWaitSeconds)
+
+    local okAfter, afterDescendants = pcall(Workspace.GetDescendants, Workspace)
+    streamingReport.after = okAfter and #afterDescendants or 0
+    logConsole(string.format("streaming: %d -> %d Workspace instances", streamingReport.before, streamingReport.after), "ok")
+end
+
+local function restoreStreaming()
+    if not streamingReport.forced then return end
+    if streamingReport.originalMin ~= nil then
+        pcall(function() Workspace.StreamingMinRadius = streamingReport.originalMin end)
+    end
+    if streamingReport.originalTarget ~= nil then
+        pcall(function() Workspace.StreamingTargetRadius = streamingReport.originalTarget end)
+    end
+end
+
+local function sectionStreaming()
+    local out = {}
+    out[#out + 1] = "Workspace.StreamingEnabled : " .. tostring(streamingReport.enabled)
+    if not streamingReport.enabled then
+        out[#out + 1] = ""
+        out[#out + 1] = "Streaming is off for this game: a single scan already sees the whole server-replicated world, nothing to force."
+        return table.concat(out, "\n")
+    end
+    out[#out + 1] = string.format("Forced a wider stream-in        : %s", tostring(streamingReport.forced))
+    out[#out + 1] = string.format("Workspace instances before/after : %d -> %d", streamingReport.before, streamingReport.after)
+    out[#out + 1] = string.format("StreamingMinRadius (restored after): %s -> %s", tostring(streamingReport.originalMin), tostring(CONFIG.StreamRadius))
+    out[#out + 1] = string.format("StreamingTargetRadius (restored after): %s -> %s", tostring(streamingReport.originalTarget), tostring(CONFIG.StreamRadius))
+    out[#out + 1] = ""
+    if streamingReport.after <= streamingReport.before then
+        out[#out + 1] = "No new instances arrived during the wait - either the whole map was already loaded, "
+            .. "or RequestStreamAroundAsync/the radius override isn't supported here. For full coverage on a big "
+            .. "map, consider physically walking/flying around it once before dumping, then dumping again."
+    else
+        out[#out + 1] = string.format("%d additional instances streamed in and are included in TREE/GEOMETRY/ALLPARTS/STATS below.",
+            streamingReport.after - streamingReport.before)
+    end
+    out[#out + 1] = "Note: even with this, a very large map may still only be partially loaded from one spot. "
+        .. "This reduces the gap, it does not guarantee every corner of the map streamed in."
+    return table.concat(out, "\n")
+end
+
+-- ═════════════ ALLPARTS (v8): detailed per-part dump across every root, not just Workspace ═════════════
+local function sectionAllParts(ctx)
+    local out = {}
+    local totalLines = 0
+    local rootNames = {}
+    for _, name in ipairs(CONFIG.TreeRoots) do rootNames[#rootNames + 1] = name end
+    table.insert(rootNames, 1, "Workspace")
+
+    for rootIndex, rootName in ipairs(rootNames) do
+        local root = service(rootName)
+        if root then
+            local ok, descendants = pcall(root.GetDescendants, root)
+            if ok then
+                local groups, groupOrder = {}, {}
+                for _, inst in ipairs(descendants) do
+                    if inst:IsA("BasePart") and totalLines < CONFIG.AllPartsCap then
+                        local top = inst
+                        while top.Parent and top.Parent ~= root do top = top.Parent end
+                        local key = top.Name
+                        local group = groups[key]
+                        if not group then
+                            group = { count = 0, lines = {} }
+                            groups[key] = group
+                            groupOrder[#groupOrder + 1] = key
+                        end
+                        group.count = group.count + 1
+                        if #group.lines < CONFIG.AllPartsPerGroupCap then
+                            local size = inst.Size
+                            local position = inst.Position
+                            local orientation = inst.Orientation
+                            local color = inst.Color
+                            local attrs = attrString(inst, 10)
+                            group.lines[#group.lines + 1] = string.format(
+                                "%s [%s]  size=%s  pos=%s  rot=%s  color=%s  material=%s  anchored=%s  canCollide=%s%s%s%s",
+                                inst.Name, inst.ClassName, fmtValue(size), fmtValue(position),
+                                string.format("(%.1f, %.1f, %.1f)", orientation.X, orientation.Y, orientation.Z),
+                                colorHex(color), tostring(inst.Material), tostring(inst.Anchored), tostring(inst.CanCollide),
+                                (inst.Transparency or 0) > 0 and string.format("  transparency=%.2f", inst.Transparency) or "",
+                                (inst.Reflectance or 0) > 0 and string.format("  reflectance=%.2f", inst.Reflectance) or "",
+                                attrs and ("  attrs{" .. attrs .. "}") or "")
+                            totalLines = totalLines + 1
+                        end
+                    end
+                end
+                table.sort(groupOrder, function(a, b) return groups[a].count > groups[b].count end)
+                if #groupOrder > 0 then
+                    out[#out + 1] = string.format("== %s (%d part groups)", rootName, #groupOrder)
+                    for _, key in ipairs(groupOrder) do
+                        local group = groups[key]
+                        out[#out + 1] = string.format("[%s]  %d parts", key, group.count)
+                        for _, line in ipairs(group.lines) do out[#out + 1] = "  " .. line end
+                        if group.count > #group.lines then
+                            out[#out + 1] = string.format("  ... +%d more parts in this group not listed", group.count - #group.lines)
+                        end
+                    end
+                    out[#out + 1] = ""
+                end
+            end
+        end
+        ctx.progress(rootIndex / #rootNames)
+        task.wait()
+    end
+    table.insert(out, 1, string.format("Part properties (name, class, size, position, rotation, color, material, physics flags) across every root, cap %d total lines.\n", CONFIG.AllPartsCap))
+    return table.concat(out, "\n")
+end
+
+-- ═════════════ SECTION TABLE ═════════════
+local SECTION_DEFS = {
+    { key = "meta",      label = "META",      title = "GAME META",                       desc = "ids, creator, product info, server and platform", run = sectionMeta },
+    { key = "web",       label = "WEB",       title = "WEB INFO (CREATOR, STATS, BADGES, PASSES, SERVERS)", desc = "creator, votes, badges, passes, servers via the Roblox API", run = sectionWeb },
+    { key = "subplaces", label = "SUBPLACES", title = "SUBPLACES (MAIN PLACE, OTHER PLACES IN THIS UNIVERSE)", desc = "whether this is the universe's main place or a subplace, and what else exists", run = sectionSubplaces },
+    { key = "server",    label = "SERVER",    title = "SERVER (SIZE, UPTIME, PING, REGION)", desc = "player count/fill, uptime, ping+jitter, region hints, public sample", run = sectionServer },
+    { key = "profiles",  label = "PROFILES",  title = "PLAYER WEB PROFILES",             desc = "per-player account age, bans, bio, friends (rate-limited)", run = sectionProfiles },
+    { key = "changes",   label = "CHANGES",   title = "CHANGES SINCE LAST DUMP",         desc = "script and remote diff against the previous dump", run = sectionChanges },
+    { key = "executor",  label = "EXECUTOR",  title = "EXECUTOR SUPPORT",                desc = "which executor functions exist", run = sectionExecutor },
+    { key = "env",       label = "ENV",       title = "ENVIRONMENT, LOG, KEYBINDS, MEMORY", desc = "genv, shared, output log, bound actions, memory", run = sectionEnvironment },
+    { key = "streaming", label = "STREAM",    title = "STREAMING (WORLD LOAD COVERAGE)", desc = "whether StreamingEnabled is on, and how much of the map was forced to load", run = sectionStreaming },
+    { key = "props",     label = "SERVICES",  title = "SERVICE PROPERTIES",              desc = "workspace/lighting/players settings, attributes", run = sectionProps },
+    { key = "lightingfx", label = "LIGHTFX",   title = "LIGHTING POST-EFFECTS + EXTRA SERVICES", desc = "bloom/DOF/atmosphere/sky + AvatarSettings/MaterialService/etc", run = sectionLightingFx },
+    { key = "allprops",   label = "ALLPROPS",  title = "ALL PROPERTIES (API DUMP)",       desc = "every known property per class, via the official Roblox API dump", run = sectionAllProps },
+    { key = "players",   label = "PLAYERS",   title = "PLAYERS",                         desc = "every player, humanoid stats, tools, your GUI", run = sectionPlayers },
+    { key = "interact",  label = "INTERACT",  title = "INTERACTABLES, NPCS, GUI BUTTONS", desc = "prompts, click detectors, seats, spawns, NPCs, buttons", run = sectionInteract },
+    { key = "geometry",  label = "GEOMETRY",  title = "WORLD GEOMETRY (MAPS, PARTS, NPCS, BILLBOARDS)", desc = "every part grouped by map: size/color/coords/material + NPCs/spawns/billboards", run = sectionGeometry },
+    { key = "allparts",  label = "ALLPARTS",  title = "ALL PARTS (EVERY ROOT, FULL DETAIL)", desc = "name/size/position/rotation/color/material for every part in every root, not just Workspace", run = sectionAllParts },
+    { key = "animations", label = "ANIMS",    title = "ANIMATIONS (PLAYING + ASSET INDEX)", desc = "tracks playing on players/NPCs and every animation id used", run = sectionAnimations },
+    { key = "audio",     label = "AUDIO",     title = "AUDIO (PLAYING + COUNTS)",        desc = "sounds currently playing and sound instance counts", run = sectionAudio },
+    { key = "uitext",    label = "UITEXT",    title = "UI TEXT STRINGS",                 desc = "every non-empty text string in PlayerGui/StarterGui", run = sectionUiText },
+    { key = "entities",  label = "ENTITIES",  title = "TAGGED ENTITIES",                 desc = "every model with an EntityId attribute: mode, state, position", run = sectionEntities },
+    { key = "constraints", label = "JOINTS",   title = "CONSTRAINTS AND RIG JOINTS",      desc = "Motor6D/Weld/HingeConstraint/etc with their connected parts", run = sectionConstraints },
+    { key = "attrindex",  label = "ATTRS",     title = "ATTRIBUTE REVERSE INDEX",         desc = "every attribute name seen, how often, and sample values", run = sectionAttrIndex },
+    { key = "tree",      label = "TREE",      title = "INSTANCE TREE",                   desc = "every service tree with values, attributes, tags", run = sectionTree },
+    { key = "remotes",   label = "REMOTES",   title = "REMOTES",                         desc = "remotes with paths, listeners, usage lines", run = sectionRemotes },
+    { key = "netcalls",  label = "NETCALLS",  title = "PROTOCOL: ACTIONS, EVENTS, PACKET SHAPES", desc = "action/event names and packet shapes - covers both {a=\"x\"} dispatch tables and Fire(\"x\",...)-style calls", run = sectionNetcalls },
+    { key = "netcallsgrouped", label = "NETSHAPES", title = "PACKET CATALOG (PER ACTION/EVENT NAME)",   desc = "every distinct argument shape grouped by action or event name, whichever networking style the game uses", run = sectionNetcallsGrouped },
+    { key = "traffic",   label = "TRAFFIC",   title = "RECORDED SESSION TRAFFIC",        desc = "packets captured with REC (RECORD tab)", run = sectionTraffic },
+    { key = "statediff", label = "STATEDIFF", title = "STATE DIFF (SNAPSHOT A -> B)",    desc = "attribute/state changes between SNAP A and SNAP B", run = sectionStateDiff },
+    { key = "modules",   label = "MODULES",   title = "LOADED MODULE EXPORTS",           desc = "what every loaded module returns (configs, items)", run = sectionModules },
+    { key = "upvalues",  label = "UPVALUES",  title = "MODULE INTERNALS (UPVALUES)",     desc = "internal state captured by module functions", run = sectionUpvalues },
+    { key = "callsites", label = "CALLSITES", title = "REMOTE CALL SITES (GC)",          desc = "live functions that call FireServer/InvokeServer", run = sectionCallsites },
+    { key = "stats",     label = "STATS",     title = "STATISTICS + ASSETS",             desc = "class counts, tags, asset index", run = sectionStats },
+    { key = "numbers",   label = "NUMBERS",   title = "MODULE NUMBER CHANGES",           desc = "numeric values inside module exports that changed since the last dump", run = sectionNumberChanges },
+    { key = "scripts",   label = "SCRIPTS",   title = "DECOMPILED SCRIPTS",              desc = "all scripts decompiled with metadata", run = sectionScripts },
+}
+-- scripts run before remotes/netcalls so they can use the decompiled sources; changes runs last
+local RUN_ORDER = { "meta", "web", "subplaces", "server", "profiles", "executor", "env", "streaming", "props", "lightingfx",
+    "players", "stats", "scripts", "tree", "interact", "geometry", "allparts", "animations", "audio", "uitext",
+    "entities", "constraints", "attrindex", "remotes", "netcalls", "netcallsgrouped", "allprops",
+    "modules", "upvalues", "callsites", "traffic", "statediff", "numbers", "changes" }
+
+local function runDump()
+    if busy then
+        logConsole("busy, wait for the current dump", "warn")
+        return
+    end
+    busy = true
+    census, sources = nil, nil
+    local startedAt = os.clock()
+
+    local ok, err = pcall(function()
+        ensureAllRoots()
+        prepareStreaming()
+        logConsole("scanning instances for cost estimate...", "section")
+        local preData = runCensus()
+
+        local byKey = {}
+        local enabledCount = 0
+        for _, def in ipairs(SECTION_DEFS) do
+            byKey[def.key] = def
+            if CONFIG.Sections[def.key] then enabledCount = enabledCount + 1 end
+        end
+        if enabledCount == 0 then
+            logConsole("no sections selected", "warn")
+            return
+        end
+
+        -- weight each section by roughly how much work it actually does, so the bar reflects real
+        -- time instead of treating a 2-second section the same as one that takes minutes
+        local WEIGHTS = {}
+        for _, def in ipairs(SECTION_DEFS) do WEIGHTS[def.key] = 1 end
+        WEIGHTS.scripts = math.max(1, #preData.scripts / 15)
+        WEIGHTS.tree = math.max(1, preData.total / 4000)
+        WEIGHTS.geometry = math.max(1, preData.total / 4000)
+        WEIGHTS.allprops = 4
+        WEIGHTS.allparts = math.max(1, preData.total / 2500)
+        WEIGHTS.upvalues = 3
+        WEIGHTS.modules = 2
+        local totalWeight = 0
+        for _, def in ipairs(SECTION_DEFS) do
+            if CONFIG.Sections[def.key] then totalWeight = totalWeight + WEIGHTS[def.key] end
+        end
+
+        local results = {}
+        local doneWeight = 0
+        for _, key in ipairs(RUN_ORDER) do
+            local def = byKey[key]
+            if def and CONFIG.Sections[key] then
+                logConsole("running " .. def.label .. "...", "section")
+                setStage(def.label)
+                local started = os.clock()
+                local weight = WEIGHTS[key]
+                local base = doneWeight
+                local ctx = { progress = function(fraction) setProgress((base + fraction * weight) / totalWeight) end }
+                local okSection, text = pcall(def.run, ctx)
+                if not okSection then
+                    logConsole("section " .. def.label .. " failed: " .. limitText(tostring(text), 80), "error")
+                    text = "[!] section failed: " .. tostring(text)
+                end
+                results[key] = type(text) == "string" and text or tostring(text)
+                doneWeight = doneWeight + weight
+                setProgress(doneWeight / totalWeight)
+                logConsole(string.format("%s done (%.1fs)", def.label, os.clock() - started), "ok")
+                task.wait()
+            end
+        end
+
+        local contents = {}
+        local body = {}
+        for _, def in ipairs(SECTION_DEFS) do
+            local text = results[def.key]
+            if text then
+                contents[#contents + 1] = string.format("  %-26s %7d lines", def.title, countLines(text))
+                body[#body + 1] = string.format(
+                    "\n====================================================================\n"
+                        .. "== SECTION: %s\n"
+                        .. "====================================================================\n%s\n",
+                    def.title, text)
+            end
+        end
+
+        local creatorText = "unknown"
+        if type(dumpMeta.creator) == "table" then
+            creatorText = string.format("%s (%s %s)", tostring(dumpMeta.creator.Name),
+                tostring(dumpMeta.creator.CreatorType), tostring(dumpMeta.creator.CreatorTargetId))
+        end
+        local executorName = "unknown"
+        if identifyexecutor then
+            local okName, name = pcall(identifyexecutor)
+            if okName then executorName = tostring(name) end
+        end
+        local header = string.format(
+            "====================================================================\n"
+                .. "                  YINYANG GAME DUMP v10 - ARCHIVE REPORT\n"
+                .. "====================================================================\n"
+                .. "[+] Game Name        : %s\n"
+                .. "[+] Creator          : %s\n"
+                .. "[+] Place ID         : %d\n"
+                .. "[+] Universe ID      : %s\n"
+                .. "[+] Job ID           : %s\n"
+                .. "[+] Executor         : %s\n"
+                .. "[+] Date             : %s\n"
+                .. "[+] Dump time        : %.1fs\n"
+                .. "====================================================================\n"
+                .. "CONTENTS\n%s\n",
+            resolveGameName(), creatorText, game.PlaceId, tostring(game.GameId), tostring(game.JobId), executorName,
+            os.date("%Y-%m-%d %H:%M:%S"), os.clock() - startedAt, table.concat(contents, "\n"))
+
+        local document = scrubText(header .. table.concat(body))
+        local paths, saveError = saveFileMulti(document, "FULL")
+        if paths and #paths > 0 then
+            lastSavedPath = paths[#paths]
+            if #paths == 1 then
+                logConsole("SAVED " .. paths[1] .. string.format("  (%.1f MB)", #document / 1048576), "ok")
+            else
+                logConsole(string.format("SAVED %d part files (%.1f MB total):", #paths, #document / 1048576), "ok")
+                for _, p in ipairs(paths) do logConsole("  " .. p, "ok") end
+            end
+        else
+            logConsole("WRITE ERROR: " .. tostring(saveError), "error")
+        end
+        pcall(writeManifest)
+        restoreStreaming()
+    end)
+
+    busy = false
+    census, sources = nil, nil
+    setProgress(0)
+    if not ok then
+        logConsole("ERROR: " .. tostring(err), "error")
+    end
+end
+
+-- ═════════════ GUI ═════════════
+local WHITE = Color3.fromRGB(245, 245, 245)
+local GRAY  = Color3.fromRGB(150, 150, 150)
+local BLACK = Color3.fromRGB(8, 8, 8)
+local LOG_COLORS = {
+    info    = Color3.fromRGB(225, 225, 225),
+    ok      = Color3.fromRGB(255, 255, 255),
+    warn    = Color3.fromRGB(190, 190, 190),
+    error   = Color3.fromRGB(255, 90, 90),
+    section = Color3.fromRGB(150, 150, 150),
+}
+
+local function create(className, props, parent)
+    local inst = Instance.new(className)
+    for key, value in pairs(props) do
+        inst[key] = value
+    end
+    inst.Parent = parent
+    return inst
+end
+
+local function addCorner(inst, radius)
+    return create("UICorner", { CornerRadius = UDim.new(0, radius) }, inst)
+end
+
+local function addStroke(inst, transparency)
+    return create("UIStroke", {
+        Color = WHITE, Transparency = transparency, Thickness = 1,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+    }, inst)
+end
+
+local function glass(inst, transparency, radius)
+    inst.BackgroundColor3 = Color3.new(1, 1, 1)
+    inst.BackgroundTransparency = transparency
+    inst.BorderSizePixel = 0
+    create("UIGradient", {
+        Color = ColorSequence.new(Color3.fromRGB(44, 44, 44), Color3.fromRGB(4, 4, 4)),
+        Rotation = 120,
+    }, inst)
+    addCorner(inst, radius)
+    addStroke(inst, 0.84)
+end
+
+local function newButton(parent, text, size, position)
+    local button = create("TextButton", {
+        AutoButtonColor = false, Size = size, Position = position or UDim2.new(0, 0, 0, 0),
+        BackgroundColor3 = WHITE, BackgroundTransparency = 0.92, BorderSizePixel = 0,
+        Text = text, TextColor3 = WHITE, TextSize = 12, Font = Enum.Font.GothamBold,
+    }, parent)
+    addCorner(button, 8)
+    addStroke(button, 0.88)
+    return button
+end
+
+local function styleToggle(button, active)
+    button.BackgroundTransparency = active and 0.1 or 0.92
+    button.TextColor3 = active and BLACK or WHITE
+end
+
+local function copyToClipboard(text)
+    local clip = setclipboard or toclipboard
+    if not clip then return false end
+    return (pcall(clip, text))
+end
+
+local function flash(button, text)
+    local original = button.Text
+    button.Text = text
+    task.delay(0.9, function()
+        if button.Parent then button.Text = original end
+    end)
+end
+
+local function makeDraggable(handle, target)
+    local dragging = false
+    local dragStart, startPosition
+
+    table.insert(connections, handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPosition = target.Position
+            local changedConnection
+            changedConnection = input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                    if changedConnection then changedConnection:Disconnect() end
+                end
+            end)
+        end
+    end))
+
+    table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+        if not dragging then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch then
+            local delta = input.Position - dragStart
+            target.Position = UDim2.new(
+                startPosition.X.Scale, startPosition.X.Offset + delta.X,
+                startPosition.Y.Scale, startPosition.Y.Offset + delta.Y
+            )
+        end
+    end))
+end
+
+local logLines = {}
+local lastSavedPath = nil
+
+local function buildLoadingScreen(screenGui, onDone)
+    local TweenService = game:GetService("TweenService")
+    local overlay = create("Frame", {
+        Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = BLACK, BackgroundTransparency = 1, BorderSizePixel = 0,
+        ZIndex = 50,
+    }, screenGui)
+
+    local card = create("Frame", {
+        Size = UDim2.new(0, 320, 0, 180), Position = UDim2.new(0.5, -160, 0.5, -75), ZIndex = 51,
+        BackgroundTransparency = 1,
+    }, overlay)
+    local cardStroke = addStroke(card, 1)
+    create("UIGradient", {
+        Color = ColorSequence.new(Color3.fromRGB(44, 44, 44), Color3.fromRGB(4, 4, 4)), Rotation = 120,
+    }, card)
+    addCorner(card, 14)
+    card.BackgroundColor3 = Color3.new(1, 1, 1)
+    local cardScale = create("UIScale", { Scale = 0.8 }, card)
+
+    local avatar = create("ImageLabel", {
+        Size = UDim2.new(0, 60, 0, 60), Position = UDim2.new(0, 20, 0, 20), BackgroundTransparency = 1,
+        ImageTransparency = 1,
+        Image = "rbxthumb://type=AvatarHeadShot&id=" .. tostring(LocalPlayer.UserId) .. "&w=150&h=150", ZIndex = 52,
+    }, card)
+    addCorner(avatar, 30)
+    local avatarStroke = addStroke(avatar, 1)
+
+    local welcome = create("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.new(0, 92, 0, 24), Size = UDim2.new(1, -108, 0, 20),
+        Text = "Welcome", TextColor3 = GRAY, TextTransparency = 1, TextSize = 12, Font = Enum.Font.Gotham,
+        TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 52,
+    }, card)
+    local nameLabel = create("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.new(0, 92, 0, 42), Size = UDim2.new(1, -108, 0, 26),
+        Text = LocalPlayer.DisplayName, TextColor3 = WHITE, TextTransparency = 1, TextSize = 16, Font = Enum.Font.GothamBold,
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 52,
+    }, card)
+    local platform = UserInputService.TouchEnabled and "Mobile" or "Desktop"
+    local detailLabel = create("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.new(0, 92, 0, 66), Size = UDim2.new(1, -108, 0, 16),
+        Text = string.format("@%s  -  %dd account  -  %s", LocalPlayer.Name, LocalPlayer.AccountAge, platform),
+        TextColor3 = GRAY, TextTransparency = 1, TextSize = 11, Font = Enum.Font.Code,
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 52,
+    }, card)
+    local gameLabel = create("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.new(0, 20, 0, 92), Size = UDim2.new(1, -40, 0, 16),
+        Text = "Place " .. tostring(game.PlaceId), TextColor3 = GRAY, TextTransparency = 1, TextSize = 10,
+        Font = Enum.Font.Code, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 52,
+    }, card)
+    task.spawn(function()
+        local ok, info = pcall(function() return MarketplaceService:GetProductInfo(game.PlaceId) end)
+        if ok and type(info) == "table" and gameLabel.Parent then
+            gameLabel.Text = string.format("%s  (place %s)", tostring(info.Name), tostring(game.PlaceId))
+        end
+    end)
+
+    local track = create("Frame", {
+        Position = UDim2.new(0, 20, 1, -34), Size = UDim2.new(1, -40, 0, 5), BackgroundColor3 = WHITE,
+        BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 52,
+    }, card)
+    addCorner(track, 2)
+    local fill = create("Frame", { Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = WHITE, BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 53 }, track)
+    addCorner(fill, 2)
+    local status = create("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.new(0, 20, 1, -18), Size = UDim2.new(1, -40, 0, 14),
+        Text = "initializing...", TextColor3 = GRAY, TextTransparency = 1, TextSize = 10, Font = Enum.Font.Code,
+        TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 52,
+    }, card)
+
+    -- fade + slide + pop in
+    card.Position = UDim2.new(0.5, -160, 0.5, -45)
+    local fadeInfo = TweenInfo.new(0.6, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    TweenService:Create(cardScale, TweenInfo.new(0.55, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+    TweenService:Create(overlay, fadeInfo, { BackgroundTransparency = 0.08 }):Play()
+    TweenService:Create(card, fadeInfo, { BackgroundTransparency = 0.15, Position = UDim2.new(0.5, -160, 0.5, -75) }):Play()
+    TweenService:Create(cardStroke, fadeInfo, { Transparency = 0.3 }):Play()
+    TweenService:Create(avatar, fadeInfo, { ImageTransparency = 0 }):Play()
+    TweenService:Create(avatarStroke, fadeInfo, { Transparency = 0.6 }):Play()
+    TweenService:Create(welcome, fadeInfo, { TextTransparency = 0 }):Play()
+    TweenService:Create(nameLabel, fadeInfo, { TextTransparency = 0 }):Play()
+    TweenService:Create(detailLabel, TweenInfo.new(0.6, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, 0, false, 0.12), { TextTransparency = 0 }):Play()
+    TweenService:Create(gameLabel, TweenInfo.new(0.6, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, 0, false, 0.22), { TextTransparency = 0 }):Play()
+    TweenService:Create(track, fadeInfo, { BackgroundTransparency = 0.88 }):Play()
+    TweenService:Create(fill, fadeInfo, { BackgroundTransparency = 0 }):Play()
+    TweenService:Create(status, fadeInfo, { TextTransparency = 0 }):Play()
+
+    local steps = {
+        { 0.12, "locating game modules" }, { 0.30, "checking executor capabilities" },
+        { 0.48, "indexing services" }, { 0.66, "preparing sections" },
+        { 0.84, "building interface" }, { 1.00, "ready" },
+    }
+    task.spawn(function()
+        task.wait(0.55)
+        for _, step in ipairs(steps) do
+            TweenService:Create(fill, TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+                { Size = UDim2.new(step[1], 0, 1, 0) }):Play()
+            status.Text = step[2] .. "..."
+            task.wait(0.45)
+        end
+        task.wait(0.3)
+
+        local fadeOutInfo = TweenInfo.new(0.4, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+        TweenService:Create(overlay, fadeOutInfo, { BackgroundTransparency = 1 }):Play()
+        TweenService:Create(card, fadeOutInfo, { BackgroundTransparency = 1, Position = UDim2.new(0.5, -160, 0.5, -90) }):Play()
+        TweenService:Create(cardStroke, fadeOutInfo, { Transparency = 1 }):Play()
+        TweenService:Create(avatar, fadeOutInfo, { ImageTransparency = 1 }):Play()
+        TweenService:Create(avatarStroke, fadeOutInfo, { Transparency = 1 }):Play()
+        TweenService:Create(welcome, fadeOutInfo, { TextTransparency = 1 }):Play()
+        TweenService:Create(nameLabel, fadeOutInfo, { TextTransparency = 1 }):Play()
+        TweenService:Create(detailLabel, fadeOutInfo, { TextTransparency = 1 }):Play()
+        TweenService:Create(gameLabel, fadeOutInfo, { TextTransparency = 1 }):Play()
+        TweenService:Create(track, fadeOutInfo, { BackgroundTransparency = 1 }):Play()
+        TweenService:Create(fill, fadeOutInfo, { BackgroundTransparency = 1 }):Play()
+        TweenService:Create(status, fadeOutInfo, { TextTransparency = 1 }):Play()
+        task.wait(0.45)
+        overlay:Destroy()
+        if onDone then onDone() end
+    end)
+end
+
+local function buildGui()
+    local screenGui = create("ScreenGui", {
+        Name = "YYD_" .. tostring(math.random(1000, 9999)), ResetOnSpawn = false, DisplayOrder = 999,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    }, nil)
+    local parented = false
+    if gethui then
+        parented = pcall(function() screenGui.Parent = gethui() end)
+    end
+    if not parented and CoreGui then
+        parented = pcall(function() screenGui.Parent = CoreGui end)
+    end
+    if not parented then
+        screenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+    end
+    gui.Screen = screenGui
+
+    local main = create("Frame", {
+        Size = UDim2.new(0, 360, 0, 300), Position = UDim2.new(0.5, -180, 0.5, -150), Visible = false,
+    }, screenGui)
+    glass(main, 0.18, 14)
+    gui.Main = main
+    local baseScale = UserInputService.TouchEnabled and 0.92 or 1
+    local mainScale = create("UIScale", { Scale = baseScale }, main)
+
+    -- a real intro/outro for the panel itself, not just the one-time loading screen: fades and pops
+    -- in on open, fades and shrinks out on close, instead of an abrupt Visible flip
+    local panelAnimating = false
+    local function togglePanel()
+        if panelAnimating then return end
+        local TweenService = game:GetService("TweenService")
+        if not main.Visible then
+            main.Visible = true
+            main.BackgroundTransparency = 1
+            mainScale.Scale = baseScale * 0.85
+            panelAnimating = true
+            TweenService:Create(main, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+                { BackgroundTransparency = 0.18 }):Play()
+            local tween = TweenService:Create(mainScale, TweenInfo.new(0.28, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+                { Scale = baseScale })
+            tween:Play()
+            tween.Completed:Once(function() panelAnimating = false end)
+        else
+            panelAnimating = true
+            TweenService:Create(main, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.In),
+                { BackgroundTransparency = 1 }):Play()
+            local tween = TweenService:Create(mainScale, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.In),
+                { Scale = baseScale * 0.85 })
+            tween:Play()
+            tween.Completed:Once(function()
+                main.Visible = false
+                panelAnimating = false
+            end)
+        end
+    end
+    gui.togglePanel = togglePanel
+
+    local titleBar = create("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 32) }, main)
+    local titleTextX = 14
+    if CONFIG.LogoAssetId ~= 0 then
+        create("ImageLabel", {
+            BackgroundTransparency = 1, Position = UDim2.new(0, 12, 0.5, -10), Size = UDim2.new(0, 20, 0, 20),
+            Image = "rbxassetid://" .. tostring(CONFIG.LogoAssetId),
+        }, titleBar)
+        titleTextX = 38
+    end
+    create("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.new(0, titleTextX, 0, 0), Size = UDim2.new(1, -titleTextX - 76, 1, 0),
+        Text = "YINYANG DECOMPILER v10.0", TextColor3 = WHITE, TextSize = 12, Font = Enum.Font.GothamBold,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, titleBar)
+    local minimize = newButton(titleBar, "–", UDim2.new(0, 26, 0, 22), UDim2.new(1, -62, 0.5, -11))
+    local close = newButton(titleBar, "×", UDim2.new(0, 26, 0, 22), UDim2.new(1, -32, 0.5, -11))
+    makeDraggable(titleBar, main)
+
+    local body = create("Frame", {
+        BackgroundTransparency = 1, Position = UDim2.new(0, 8, 0, 36), Size = UDim2.new(1, -16, 1, -44),
+    }, main)
+
+    local startButton = newButton(body, "START DECOMPILATION", UDim2.new(1, 0, 0, 36), UDim2.new(0, 0, 0, 0))
+    styleToggle(startButton, true)
+    table.insert(connections, startButton.Activated:Connect(function() task.spawn(runDump) end))
+
+    local searchBox = create("TextBox", {
+        Position = UDim2.new(0, 0, 0, 42), Size = UDim2.new(1, 0, 0, 24), BackgroundColor3 = WHITE,
+        BackgroundTransparency = 0.92, BorderSizePixel = 0, Text = "", PlaceholderText = "search log...",
+        PlaceholderColor3 = GRAY, TextColor3 = WHITE, TextSize = 11, Font = Enum.Font.Code,
+        ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left,
+    }, body)
+    addCorner(searchBox, 7)
+    addStroke(searchBox, 0.88)
+    create("UIPadding", { PaddingLeft = UDim.new(0, 8) }, searchBox)
+
+    gui.console = create("ScrollingFrame", {
+        Position = UDim2.new(0, 0, 0, 72), Size = UDim2.new(1, 0, 1, -110),
+        BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.4, BorderSizePixel = 0,
+        CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        ScrollBarThickness = 3, ScrollBarImageColor3 = WHITE,
+    }, body)
+    addCorner(gui.console, 8)
+    addStroke(gui.console, 0.9)
+    create("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingLeft = UDim.new(0, 5), PaddingRight = UDim.new(0, 5), PaddingBottom = UDim.new(0, 4) }, gui.console)
+    local consoleText = create("TextLabel", {
+        BackgroundTransparency = 1, Size = UDim2.new(1, -4, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+        RichText = true, TextWrapped = true, Text = "", TextSize = 10, Font = Enum.Font.Code,
+        TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+    }, gui.console)
+
+    local track = create("Frame", {
+        Position = UDim2.new(0, 0, 1, -30), Size = UDim2.new(1, 0, 0, 4), BackgroundColor3 = WHITE,
+        BackgroundTransparency = 0.88, BorderSizePixel = 0,
+    }, body)
+    addCorner(track, 2)
+    local fill = create("Frame", { Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = WHITE, BorderSizePixel = 0 }, track)
+    addCorner(fill, 2)
+    gui.Stage = create("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.new(0, 0, 1, -20), Size = UDim2.new(1, 0, 0, 14),
+        Text = "idle", TextColor3 = GRAY, TextSize = 10, Font = Enum.Font.Code,
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+    }, body)
+    local stageName = "idle"
+    local lastFraction = 0
+    setStage = function(name)
+        stageName = name
+        gui.Stage.Text = string.format("%s  %d%%", stageName, math.floor(lastFraction * 100))
+    end
+    setProgress = function(fraction)
+        lastFraction = math.clamp(fraction, 0, 1)
+        fill.Size = UDim2.new(lastFraction, 0, 1, 0)
+        gui.Stage.Text = string.format("%s  %d%%", stageName, math.floor(lastFraction * 100))
+    end
+
+    -- a single rich-text label instead of one Instance per line: with tens of thousands of log lines,
+    -- creating/destroying a TextLabel per line (the old approach) is what froze the game. This only
+    -- ever touches one Instance's .Text, however many lines are logged.
+    local LOG_CAP = 500
+    local function escapeRich(text)
+        text = tostring(text)
+        text = text:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub('"', "&quot;")
+        return text
+    end
+    local renderScheduled = false
+    local function renderConsole()
+        if renderScheduled then return end
+        renderScheduled = true
+        task.defer(function()
+            renderScheduled = false
+            if not consoleText.Parent then return end
+            local filter = string.lower(searchBox.Text or "")
+            local parts = {}
+            for _, entry in ipairs(logLines) do
+                if filter == "" or string.find(string.lower(entry.text), filter, 1, true) then
+                    local color = LOG_COLORS[entry.level] or LOG_COLORS.info
+                    parts[#parts + 1] = string.format('<font color="rgb(%d,%d,%d)"> &gt; %s</font>',
+                        math.floor(color.R * 255), math.floor(color.G * 255), math.floor(color.B * 255),
+                        escapeRich(entry.text))
+                end
+            end
+            consoleText.Text = table.concat(parts, "\n")
+            if filter == "" then
+                task.defer(function()
+                    if gui.console and gui.console.Parent then
+                        gui.console.CanvasPosition = Vector2.new(0, gui.console.AbsoluteCanvasSize.Y)
+                    end
+                end)
+            end
+        end)
+    end
+    table.insert(connections, searchBox:GetPropertyChangedSignal("Text"):Connect(renderConsole))
+
+    logConsole = function(message, level)
+        print("[YinYang] " .. tostring(message))
+        logLines[#logLines + 1] = { text = tostring(message), level = level or "info" }
+        if #logLines > LOG_CAP then table.remove(logLines, 1) end
+        renderConsole()
+    end
+
+    table.insert(connections, minimize.Activated:Connect(function()
+        body.Visible = not body.Visible
+        main.Size = body.Visible and UDim2.new(0, 360, 0, 300) or UDim2.new(0, 360, 0, 32)
+    end))
+    table.insert(connections, close.Activated:Connect(function()
+        if env.YYD_Cleanup then env.YYD_Cleanup() end
+    end))
+
+    if UserInputService.TouchEnabled then
+        local floating = create("TextButton", {
+            AutoButtonColor = false, Size = UDim2.new(0, 44, 0, 44), Position = UDim2.new(1, -68, 0.3, 0),
+            Text = "YY", TextColor3 = WHITE, TextSize = 13, Font = Enum.Font.GothamBold,
+        }, screenGui)
+        glass(floating, 0.18, 22)
+        makeDraggable(floating, floating)
+        table.insert(connections, floating.MouseButton1Click:Connect(function()
+            gui.togglePanel()
+        end))
+    end
+
+    buildLoadingScreen(screenGui, function()
+        main.Visible = true
+    end)
+end
+
+-- ═════════════ LOOP ═════════════
+local function startLoop()
+    table.insert(connections, RunService.Heartbeat:Connect(function()
+        pcall(flushRecorder)
+    end))
+    table.insert(connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
+        if gameProcessed then return end
+        if input.KeyCode == CONFIG.ToggleKey and gui.togglePanel then
+            gui.togglePanel()
+        end
+    end))
+end
+
+-- ═════════════ INIT ═════════════
+env.YYD_Cleanup = function()
+    for _, connection in ipairs(connections) do
+        pcall(function() connection:Disconnect() end)
+    end
+    if gui.Screen then
+        pcall(function() gui.Screen:Destroy() end)
+    end
+    env.YYD_Cleanup = nil
+end
+
+buildGui()
+startLoop()
+
+logConsole("YinYang Game Dumper v6.0 ready", "ok")
+logConsole(string.format("decompile=%s getgc=%s getconnections=%s getloadedmodules=%s writefile=%s hook=%s",
+    tostring(decompile ~= nil), tostring(getgc ~= nil), tostring(getconnections ~= nil),
+    tostring(getloadedmodules ~= nil), tostring(writefile ~= nil),
+    tostring(hookmetamethod ~= nil and getnamecallmethod ~= nil and checkcaller ~= nil)), "info")
+
+local enabledNames = {}
+for _, def in ipairs(SECTION_DEFS) do
+    if CONFIG.Sections[def.key] then enabledNames[#enabledNames + 1] = def.label end
+end
+print(string.format("[YinYang] v6 loaded | sections=%s | folder=%s | http=%s | scrub=%s | toggle=%s",
+    table.concat(enabledNames, ","), CONFIG.Folder, tostring(CONFIG.UseHttp), tostring(CONFIG.ScrubName),
+    CONFIG.ToggleKey.Name))
+   
